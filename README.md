@@ -1,0 +1,53 @@
+# lumos-api
+
+Lumos（Legil）的登录凭证和 HTTP 调用，供本机所有工作流（video-reskin、video-boomer……）共用。
+
+以前每个工作流各自扫码登录、各自换 access token，同时运行时会互相挤掉。现在：
+
+- **一份登录**：refresh token（DPAPI 加密）存在 `%APPDATA%\lumos-api\credentials.json`，环境变量 `LUMOS_API_HOME` 可覆盖。首次使用时自动导入旧的 `%APPDATA%\video-reskin\`、`%APPDATA%\video-boomer\` 里最新的登录和其他密钥（如 Gemini-neon key）。
+- **一个 access token**：换到的 access token 存在 `token.json`，所有进程共用；换 token 在跨进程锁（`token.lock`）里进行。某个进程收到 401 时，先看别的进程是否已经换了新的，有就直接用，不会再换一次把别人挤掉。服务端若在刷新时轮换 refresh token，新值会写回共享存储。
+- **同一时间只有一个扫码登录**（`login.lock`）：第二个 `login` 会等第一个结束后直接用它的结果；已存的登录仍有效时不弹二维码。
+
+## 安装
+
+用系统 Python（3.11+），不建虚拟环境：
+
+```powershell
+python -m pip install "lumos-api[login] @ git+https://github.com/Finjix/lumos-api.git"
+```
+
+本地开发时可以改用可编辑安装：`python -m pip install -e D:\project\lumos-api[login]`。
+
+## 命令
+
+```powershell
+python -m lumos_api login --no-open --timeout 1800
+```
+
+```powershell
+python -m lumos_api auth
+```
+
+`auth --forget-login` 删除已存的登录。
+
+## 代码里使用
+
+```python
+from lumos_api import credentials, lumos, net
+
+media = lumos.upload(path, "image-to-video")
+started = lumos.submit_image_to_video(prompt, [media], duration=5)
+done = lumos.wait(started["generation_id"])
+net.download(lumos.result_urls(done)[0], out)
+```
+
+- `lumos`：`call`、`user`、`upload`、`generation`、`wait`、`result_urls`；Seedance 2.5（`submit_video_edit`、`submit_image_to_image`）、Magi-2（`submit_video_to_video`、`submit_image_to_video`、`submit_frames_to_video`）、GPT-Image-2.6（`submit_image`）。
+- `credentials`：`MissingCredential`、`get_secret` / `save_secret`（其他服务密钥）、`forget_lumos_login`。
+- `login.run(timeout, open_image)`：飞书扫码登录，需要 `[login]` 依赖（playwright、pillow）和本机 Edge 或 Chrome。
+- `net`：带重试的 urllib 客户端（`json_call`、`request`、`multipart`、`download`、`HttpError`）。
+
+## 测试
+
+```powershell
+python -B -m unittest discover -s tests -v
+```

@@ -1,0 +1,108 @@
+"""The shared per-user settings folder, JSON helpers and a cross-process lock.
+
+Every tool on the machine that talks to Lumos goes through this one folder, so they share a single login and a single
+access token instead of each logging in on its own and pushing the others out.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+
+def home() -> Path:
+    """Per-user Lumos settings (credentials, access token, login browser profile); LUMOS_API_HOME overrides it."""
+    configured = os.environ.get("LUMOS_API_HOME")
+    if configured:
+        return Path(configured).resolve()
+    return appdata() / "lumos-api"
+
+
+def appdata() -> Path:
+    base = os.environ.get("APPDATA")
+    return Path(base) if base else Path.home() / ".config"
+
+
+def read(path: Path):
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+
+
+def write(path: Path, value) -> Path:
+    """Atomic UTF-8 JSON write."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + f".{os.getpid()}.{threading.get_ident()}.partial")
+    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    for attempt in range(50):           # Windows refuses the replace while another process is reading the file
+        try:
+            os.replace(temporary, path)
+            return path
+        except PermissionError:
+            if attempt == 49:
+                raise
+            time.sleep(.1)
+    return path
+
+
+def log(message: str) -> None:
+    print(message, file=sys.stderr, flush=True)
+
+
+class LockTimeout(RuntimeError):
+    pass
+
+
+_HELD: dict[str, int] = {}
+_THREAD_LOCKS: dict[str, threading.RLock] = {}
+_GUARD = threading.Lock()
+
+
+@contextmanager
+def locked(name: str, timeout: float = 120):
+    """Exclusive across processes and threads, re-entrant within a thread; the OS drops it if the process dies."""
+    with _GUARD:
+        thread_lock = _THREAD_LOCKS.setdefault(name, threading.RLock())
+    if not thread_lock.acquire(timeout=timeout):
+        raise LockTimeout(f"timed out waiting for the {name} lock")
+    try:
+        if _HELD.get(name):
+            _HELD[name] += 1
+            try:
+                yield
+            finally:
+                _HELD[name] -= 1
+            return
+        path = home() / f"{name}.lock"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a+b") as stream:
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    stream.seek(0)
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() > deadline:
+                        raise LockTimeout(f"timed out waiting for {path} (another process holds it)") from None
+                    time.sleep(.1)
+            _HELD[name] = 1
+            try:
+                yield
+            finally:
+                _HELD[name] = 0
+                stream.seek(0)
+                if os.name == "nt":
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(stream, fcntl.LOCK_UN)
+    finally:
+        thread_lock.release()

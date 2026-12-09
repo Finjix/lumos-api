@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lumos-api"
+version = "0.1.0"
+description = "Shared Lumos (Legil) login and HTTP client: one login and one access token for every tool on the machine"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+login = ["playwright>=1.64", "pillow>=12.3"]
+
+[tool.setuptools]
+packages = ["lumos_api"]
