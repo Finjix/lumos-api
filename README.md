@@ -7,6 +7,11 @@ Lumos（Legil）的登录凭证和 HTTP 调用，供本机所有工作流（vide
 - **一份登录**：refresh token（DPAPI 加密）存在 `%APPDATA%\lumos-api\credentials.json`，环境变量 `LUMOS_API_HOME` 可覆盖。首次使用时自动导入旧的 `%APPDATA%\video-reskin\`、`%APPDATA%\video-boomer\` 里最新的登录和其他密钥（如 Gemini-neon key）。
 - **一个 access token**：换到的 access token 存在 `token.json`，所有进程共用；换 token 在跨进程锁（`token.lock`）里进行。某个进程收到 401 时，先看别的进程是否已经换了新的，有就直接用，不会再换一次把别人挤掉。服务端若在刷新时轮换 refresh token，新值会写回共享存储。
 - **同一时间只有一个扫码登录**（`login.lock`）：第二个 `login` 会等第一个结束后直接用它的结果；已存的登录仍有效时不弹二维码。
+- **Lumos 每个账号只保留最新的一次登录**：任何地方（另一个工作流、另一台电脑、手机里打开的 Lumos 页面）的新扫码登录都会让之前的 refresh token 失效（刷新时返回 401 `refresh_token record ... not found`）。所以：
+  - 网关偶发的 403（`upstream connect error ... connection termination`）只是断连，会重试并报网络错误，不再误报成“登录已失效”，免得工作流为此重新扫码、把别人挤掉。
+  - 登录失效时如果另一个进程正在扫码登录，会等那次登录完成后直接用它的结果，不会再发起第二次登录。
+  - 登录后会回读共享存储，确认新的登录确实写进去了；写不进去（例如进程被沙箱隔离在这个目录之外）会直接报错，而不是悄悄只在本进程里生效。
+- **事件日志** `events.log`：每次扫码登录、换 token、被拒绝都会记一行（时间、进程号、命令、token 末 8 位），掉线时可以查出是哪个进程、哪次登录造成的。
 
 ## 安装
 

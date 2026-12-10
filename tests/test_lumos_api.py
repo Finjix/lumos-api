@@ -108,15 +108,69 @@ class SharedToken(Home):
         self.assertEqual((body["model"], body["generation_mode"]), (lumos.VIDEO_MODEL, "video_edit"))
 
 
-class Trade(unittest.TestCase):
+class Trade(Home):
+    GATEWAY = "upstream connect error or disconnect/reset before headers. reset reason: connection termination"
+
     def test_rotated_cookie_is_read(self):
         headers = {"Set-Cookie": "a=1; Path=/\nlumos_refresh_token=r2; HttpOnly"}
         payload = json.dumps({"data": {"lumos_access_token": "acc"}}).encode()
         with patch.object(net, "request", return_value=(200, payload, headers)):
             self.assertEqual(lumos._trade("r1"), ("acc", "r2"))
-        with patch.object(net, "request", side_effect=net.HttpError(401, "", "u")):
+        with patch.object(net, "request", side_effect=net.HttpError(401, '{"code":-1,"msg":"not found"}', "u")):
             with self.assertRaises(lumos.LoginRequired):
                 lumos._trade("r1")
+        self.assertIn('"trade-refused"', Path(self.folder, "events.log").read_text(encoding="utf-8"))
+
+    def test_gateway_403_is_not_a_lost_login(self):
+        payload = json.dumps({"data": {"lumos_access_token": "acc"}}).encode()
+        replies = [net.HttpError(403, self.GATEWAY, "u"), (200, payload, {})]
+
+        def request(*args, **kwargs):
+            reply = replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+        with patch.object(net, "request", side_effect=request), patch.object(lumos.time, "sleep"):
+            self.assertEqual(lumos._trade("r1"), ("acc", None))
+        with patch.object(net, "request", side_effect=net.HttpError(403, self.GATEWAY, "u")), \
+                patch.object(lumos.time, "sleep"):
+            with self.assertRaises(RuntimeError) as caught:
+                lumos._trade("r1")
+        self.assertNotIsInstance(caught.exception, credentials.MissingCredential)
+
+    def test_net_retries_gateway_403(self):
+        self.assertTrue(net.HttpError(403, self.GATEWAY, "u").gateway)
+        self.assertFalse(net.HttpError(403, '{"code":-1}', "u").gateway)
+
+    def test_adopt_checks_the_login_was_stored(self):
+        with patch.object(lumos, "_trade", return_value=("acc", None)), \
+                patch.object(credentials, "save_lumos_login"):        # the write does not land
+            with self.assertRaises(RuntimeError):
+                lumos.adopt("r-new")
+        with patch.object(lumos, "_trade", return_value=("acc", None)):
+            self.assertEqual(lumos.adopt("r-new"), "acc")
+        self.assertEqual(credentials.lumos_refresh_token(), "r-new")
+        self.assertEqual(credentials.access_token()[0], "acc")
+
+
+class WaitForLogin(Home):
+    def test_a_refused_login_waits_for_the_login_in_progress(self):
+        credentials.save_lumos_login("revoked", {})
+        script = ("import sys, time; sys.path.insert(0, sys.argv[1]); from lumos_api import common, credentials, lumos\n"
+                  "with common.locked('login'):\n    print('scanning', flush=True); time.sleep(1.5)\n"
+                  "    credentials.save_lumos_login('fresh', {}); lumos._share('access-from-login')\n")
+        child = subprocess.Popen([sys.executable, "-c", script, str(ROOT)], stdout=subprocess.PIPE, text=True,
+                                 env={**os.environ, "LUMOS_API_HOME": self.folder})
+        self.addCleanup(child.communicate)
+        self.assertEqual(child.stdout.readline().strip(), "scanning")
+        with patch.object(lumos, "_trade", side_effect=lumos.LoginRequired("revoked")):
+            self.assertEqual(lumos.access_token(), "access-from-login")
+
+    def test_without_a_login_in_progress_it_fails_at_once(self):
+        credentials.save_lumos_login("revoked", {})
+        with patch.object(lumos, "_trade", side_effect=lumos.LoginRequired("revoked")):
+            with self.assertRaises(lumos.LoginRequired):
+                lumos.access_token()
 
 
 class Lock(Home):

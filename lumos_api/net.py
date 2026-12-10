@@ -20,6 +20,18 @@ class HttpError(RuntimeError):
         super().__init__(f"HTTP {status} from {url.split('?')[0]}: {body[:600]}")
         self.status, self.body, self.url = status, body, url
 
+    @property
+    def gateway(self) -> bool:
+        """The gateway (Envoy) lost the upstream connection: a network hiccup, not an answer from the service."""
+        return is_gateway_failure(self.status, self.body)
+
+
+def is_gateway_failure(status: int, body: str) -> bool:
+    # Lumos' Envoy gateway answers dropped upstream connections with a plain-text 403/503:
+    # "upstream connect error or disconnect/reset before headers. reset reason: connection termination".
+    return status in (403, 502, 503, 504) and ("upstream connect error" in body or "upstream request timeout" in body
+                                                or "no healthy upstream" in body)
+
 
 def multipart(fields: list[tuple[str, str | tuple[str, bytes, str]]]) -> tuple[bytes, str]:
     """Encode (name, value) pairs; a file value is (filename, bytes, content_type)."""
@@ -55,10 +67,11 @@ def request(method: str, url: str, *, body: bytes | None = None, headers: dict |
                 return response.status, response.read(), merged
         except urllib.error.HTTPError as error:
             payload = error.read()
-            if error.code in RETRY_STATUS and attempt + 1 < attempts:
+            text = payload.decode("utf-8", errors="replace")
+            if (error.code in RETRY_STATUS or is_gateway_failure(error.code, text)) and attempt + 1 < attempts:
                 time.sleep(delay); delay *= 2
                 continue
-            raise HttpError(error.code, payload.decode("utf-8", errors="replace"), url) from None
+            raise HttpError(error.code, text, url) from None
         except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, http.client.HTTPException) as error:
             if attempt + 1 < attempts:
                 time.sleep(delay); delay *= 2

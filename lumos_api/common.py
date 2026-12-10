@@ -52,6 +52,26 @@ def log(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
 
 
+EVENTS_LIMIT = 2 * 1024 * 1024
+
+
+def event(kind: str, **detail) -> None:
+    """Append one line to <home>/events.log (logins, token trades, refusals) so a lost login can be traced to the
+    process that caused it. Never raises."""
+    try:
+        path = home() / "events.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.stat().st_size > EVENTS_LIMIT:
+            os.replace(path, path.with_suffix(".log.1"))
+        row = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "pid": os.getpid(), "event": kind,
+               "user": os.environ.get("USERNAME") or os.environ.get("USER"),
+               "command": " ".join(sys.argv)[:200], **detail}
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 class LockTimeout(RuntimeError):
     pass
 

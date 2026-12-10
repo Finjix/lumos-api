@@ -14,7 +14,7 @@ import os
 import time
 
 from lumos_api import credentials, lumos
-from lumos_api.common import LockTimeout, home, locked, log
+from lumos_api.common import LockTimeout, event, home, locked, log
 
 LOGIN_URL = lumos.BASE + "/login?redirect_uri=" + lumos.BASE + "/"
 QR_SCRIPT = """() => {
@@ -73,9 +73,10 @@ def run(timeout: float = 300, open_image: bool = True) -> dict:
     try:
         with locked("login", timeout=timeout + 60):
             try:
-                return _finish(credentials.lumos_refresh_token())
+                return _finish(credentials.lumos_refresh_token(), "stored")
             except credentials.MissingCredential:
                 pass
+            event("login-qr-start")
             return _browser_login(timeout, open_image)
     except LockTimeout:
         raise LoginTimeout("another Lumos login is still waiting for its QR scan; scan that one, then retry") from None
@@ -90,7 +91,7 @@ def _browser_login(timeout: float, open_image: bool) -> dict:
             token = _cookie(context)
             if token:
                 try:
-                    return _finish(token)
+                    return _finish(token, "browser-profile")
                 except credentials.MissingCredential:
                     context.clear_cookies()
             page = context.new_page()
@@ -133,8 +134,8 @@ def _browser_login(timeout: float, open_image: bool) -> dict:
                 old.unlink(missing_ok=True)
 
 
-def _finish(token: str) -> dict:
-    lumos.adopt(token)
+def _finish(token: str, source: str = "qr") -> dict:
+    lumos.adopt(token, source)
     try:
         user = lumos.user()
     except Exception as error:       # the login works; the name is only for the summary
