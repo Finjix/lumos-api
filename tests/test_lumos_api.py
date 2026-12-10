@@ -44,19 +44,25 @@ class Credentials(Home):
         credentials.save_secret("gemini_neon_key", None)
         self.assertIsNone(credentials.get_secret("gemini_neon_key"))
 
-    def test_imports_the_newest_legacy_login(self):
-        appdata = Path(self.folder, "appdata")
-        for name, token, saved in (("video-reskin", "old", "2026-01-01 00:00:00"), ("video-boomer", "new", "2026-02-01 00:00:00")):
-            common.write(appdata / name / "credentials.json",
-                         {"lumos_refresh_token": {"value": credentials._seal(token), "saved_at": saved}})
-        common.write(appdata / "video-boomer" / "credentials.json",
-                     {**common.read(appdata / "video-boomer" / "credentials.json"),
-                      "gemini_neon_key": {"value": credentials._seal("g"), "saved_at": "2026-01-05 00:00:00"}})
-        environment = {k: v for k, v in os.environ.items() if k not in ("LUMOS_API_HOME", "VIDEO_RESKIN_HOME", "VIDEO_BOOMER_HOME")}
-        with patch.dict(os.environ, {**environment, "APPDATA": str(appdata)}, clear=True):
-            self.assertEqual(credentials.lumos_refresh_token(), "new")
-            self.assertEqual(credentials.get_secret("gemini_neon_key"), "g")
-            self.assertTrue((appdata / "lumos-api" / "credentials.json").is_file())
+    def test_imports_the_newest_login_from_every_old_store(self):
+        appdata, local = Path(self.folder, "Roaming"), Path(self.folder, "Local")
+        claude = local / "Packages" / "Claude_x" / "LocalCache" / "Roaming"      # the desktop app's redirected copy
+        rows = ((appdata / "video-reskin", "old", "2026-01-01 00:00:00"), (appdata / "lumos-api", "codex", "2026-02-01 00:00:00"),
+                (claude / "lumos-api", "claude", "2026-03-01 00:00:00"))
+        for folder, token, saved in rows:
+            common.write(folder / "credentials.json", {"lumos_refresh_token": {"value": credentials._seal(token), "saved_at": saved}})
+        common.write(claude / "video-boomer" / "credentials.json",
+                     {"gemini_neon_key": {"value": credentials._seal("g"), "saved_at": "2026-01-05 00:00:00"}})
+        environment = {k: v for k, v in os.environ.items() if k not in ("VIDEO_RESKIN_HOME", "VIDEO_BOOMER_HOME")}
+        with patch.dict(os.environ, {**environment, "APPDATA": str(appdata), "LOCALAPPDATA": str(local)}, clear=True):
+            imported = credentials._legacy_rows()
+        self.assertEqual(credentials._open(imported["lumos_refresh_token"]["value"]), "claude")
+        self.assertEqual(credentials._open(imported["gemini_neon_key"]["value"]), "g")
+
+    def test_default_home_is_outside_appdata(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LUMOS_API_HOME", None)
+            self.assertEqual(common.home(), Path.home() / ".lumos-api")
 
 
 class SharedToken(Home):

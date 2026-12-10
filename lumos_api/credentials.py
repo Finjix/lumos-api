@@ -11,7 +11,7 @@ import os
 import time
 from pathlib import Path
 
-from lumos_api.common import appdata, home, locked, read, write
+from lumos_api.common import event, home, locked, old_homes, read, write
 
 # Tools that kept their own login before lumos-api: their stores are imported once into the shared one.
 LEGACY_HOMES = (("VIDEO_RESKIN_HOME", "video-reskin"), ("VIDEO_BOOMER_HOME", "video-boomer"))
@@ -61,18 +61,25 @@ def _open(value: str) -> str:
     return (_dpapi(raw, False) if kind == "dpapi" else raw).decode("utf-8")
 
 
+def legacy_files() -> list[Path]:
+    """Credential files of earlier stores: the per-tool ones, and lumos-api's own when it lived in %APPDATA% (as this
+    process sees it, and each desktop app's redirected copy)."""
+    files = [Path(os.environ[variable]) / "credentials.json" for variable, _ in LEGACY_HOMES if os.environ.get(variable)]
+    files += [folder / "credentials.json" for folder in old_homes("lumos-api", *(name for _, name in LEGACY_HOMES))]
+    return files
+
+
 def _legacy_rows() -> dict:
-    """Newest row per key from the per-tool stores (only for the default home, never under LUMOS_API_HOME)."""
+    """Newest row per key across the earlier stores (only for the default home, never under LUMOS_API_HOME)."""
     rows: dict = {}
-    for variable, folder in LEGACY_HOMES:
-        configured = os.environ.get(variable)
+    for file in legacy_files():
         try:
-            data = read((Path(configured) if configured else appdata() / folder) / "credentials.json")
+            data = read(file)
         except (OSError, ValueError):
             continue
         for key, row in data.items():
             if isinstance(row, dict) and row.get("value") and str(row.get("saved_at", "")) >= str(rows.get(key, {}).get("saved_at", "")):
-                rows[key] = row
+                rows[key] = {**row, "imported_from": str(file)}
     return rows
 
 
@@ -88,6 +95,7 @@ def _load() -> dict:
             imported = _legacy_rows()
             if imported:
                 write(path(), imported)
+                event("import", sources=sorted({row["imported_from"] for row in imported.values()}))
             return imported
     except (OSError, ValueError):
         return {}

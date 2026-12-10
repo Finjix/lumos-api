@@ -15,16 +15,35 @@ from pathlib import Path
 
 
 def home() -> Path:
-    """Per-user Lumos settings (credentials, access token, login browser profile); LUMOS_API_HOME overrides it."""
+    """Per-user Lumos settings (credentials, access token, login browser profile); LUMOS_API_HOME overrides it.
+
+    Deliberately not under AppData: the Claude and Codex desktop apps are MSIX packages, and Windows redirects what
+    their child processes write into %APPDATA% / %LOCALAPPDATA% to a private per-app copy
+    (%LOCALAPPDATA%\\Packages\\<app>\\LocalCache\\...). A store there was really one store per app, so a login made from
+    Codex never reached workflows started from Claude, and the newer login revoked the other. The user profile folder
+    itself is not redirected, so every process on the account sees the same files."""
     configured = os.environ.get("LUMOS_API_HOME")
     if configured:
         return Path(configured).resolve()
-    return appdata() / "lumos-api"
+    return Path.home() / ".lumos-api"
 
 
 def appdata() -> Path:
     base = os.environ.get("APPDATA")
     return Path(base) if base else Path.home() / ".config"
+
+
+def old_homes(*names: str) -> list[Path]:
+    """Earlier per-user folders of these names: under %APPDATA% as this process sees it, and every packaged app's
+    redirected copy (%LOCALAPPDATA%\\Packages\\*\\LocalCache\\Roaming\\<name>)."""
+    found = [appdata() / name for name in names]
+    packages = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local") / "Packages"
+    try:
+        for package in sorted(packages.iterdir()):
+            found.extend(package / "LocalCache" / "Roaming" / name for name in names)
+    except OSError:
+        pass
+    return found
 
 
 def read(path: Path):
