@@ -41,12 +41,12 @@ python -m lumos_api auth
 from lumos_api import credentials, lumos, net
 
 media = lumos.upload(path, "image-to-video")
-started = lumos.submit_image_to_video(prompt, [media], duration=5)
+started = lumos.submit_happywan_frames(media, None, prompt, duration=5, aspect_ratio="16:9")
 done = lumos.wait(started["generation_id"])
 net.download(lumos.result_urls(done)[0], out)
 ```
 
-- `lumos`：`call`、`user`、`upload`、`generation`、`wait`、`result_urls`；Seedance 2.5（`submit_video_edit`、`submit_image_to_image`）、Magi-2（`submit_video_to_video`、`submit_image_to_video`、`submit_frames_to_video`）、GPT-Image-2.6（`submit_image`）。
+- `lumos`：`call`、`user`、`upload`、`generation`、`wait`、`result_urls`；Seedance 2.5（`submit_video_edit`、`submit_image_to_image`）、HappyWan（`submit_happywan_frames` 首尾帧、`submit_happywan_reference` 参考图片、`submit_happywan_video` 参考生视频/视频编辑/视频延长；2–45 秒或 `AUTO_SECONDS` 由模型定时长，480P/720P/1080P）、Magi-2（`submit_video_to_video`、`submit_image_to_video`、`submit_frames_to_video`）、GPT-Image-2.6（`submit_image`）。
 - `credentials`：`MissingCredential`、`get_secret` / `save_secret`（其他服务密钥）、`forget_lumos_login`。
 - `login.run(timeout, open_image)`：飞书扫码登录，需要 `[login]` 依赖（playwright、pillow）和本机 Edge 或 Chrome。
 - `net`：带重试的 urllib 客户端（`json_call`、`request`、`multipart`、`download`、`HttpError`）。

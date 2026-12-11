@@ -293,6 +293,89 @@ def submit_frames_to_video(first: dict, last: dict | None = None, prompt: str = 
     return call("POST", "/generations/image-to-video", body, timeout=120)
 
 
+HAPPYWAN_MODEL = "happywan"
+HAPPYWAN_ASPECTS = ("adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16")    # page default: adaptive
+HAPPYWAN_SECONDS = (2, 45)       # slider range, 1 s steps; AUTO_SECONDS lets the model decide (the page default)
+HAPPYWAN_RESOLUTIONS = ("480P", "720P", "1080P")
+HAPPYWAN_LIMITS = {"images": 50, "image_mb": 30, "image_edge": (240, 8000), "audios": 10, "audio_mb": 15,
+                   "audio_seconds": (2, 45), "videos": 10, "video_mb": 200, "video_seconds": (2, 45),
+                   "media_total_seconds": 45, "prompt": 25000}
+AUTO_SECONDS = -1
+
+
+def _happywan_options(prompt: str, *, duration: int, aspect_ratio: str, resolution: str, generate_audio: bool,
+                      sample_count: int, output_format: str) -> dict:
+    if int(duration) != AUTO_SECONDS and not HAPPYWAN_SECONDS[0] <= int(duration) <= HAPPYWAN_SECONDS[1]:
+        raise ValueError(f"HappyWan duration must be {HAPPYWAN_SECONDS[0]}-{HAPPYWAN_SECONDS[1]} s or "
+                         f"{AUTO_SECONDS} (auto), got {duration}")
+    if aspect_ratio not in HAPPYWAN_ASPECTS:
+        raise ValueError(f"HappyWan aspect ratio must be one of {HAPPYWAN_ASPECTS}, got {aspect_ratio}")
+    if resolution not in HAPPYWAN_RESOLUTIONS:
+        raise ValueError(f"HappyWan resolution must be one of {HAPPYWAN_RESOLUTIONS}, got {resolution}")
+    if len(prompt or "") > HAPPYWAN_LIMITS["prompt"]:
+        raise ValueError(f"HappyWan prompt is limited to {HAPPYWAN_LIMITS['prompt']} characters")
+    if sample_count not in (1, 2) or output_format not in ("mp4", "mov"):
+        raise ValueError("HappyWan takes 1 or 2 samples and mp4 or mov")
+    return {"prompt": prompt or "", "generate_audio": generate_audio, "output_format": output_format,
+            "resolution": resolution, "aspect_ratio": aspect_ratio, "duration": int(duration),
+            "sample_count": sample_count, "model": HAPPYWAN_MODEL}
+
+
+def submit_happywan_reference(prompt: str, images: list[dict], *, audios: list[dict] = (), duration: int = 5,
+                              aspect_ratio: str = "adaptive", resolution: str = "1080P", generate_audio: bool = True,
+                              sample_count: int = 1, output_format: str = "mp4") -> dict:
+    """HappyWan image to video, 参考图片 mode: 1-50 reference images (+ up to 10 reference audios, 2-45 s, 45 s in
+    total); the prompt names them as 图1/音频1. Duration 2-45 s, or AUTO_SECONDS to let the model choose."""
+    if not 1 <= len(images) <= HAPPYWAN_LIMITS["images"]:
+        raise ValueError("HappyWan reference mode takes 1-50 images")
+    body = {"generation_mode": "reference", "reference_images": [{**i, "reference_type": "BASE"} for i in images]}
+    if audios:
+        body["reference_audios"] = list(audios)[:HAPPYWAN_LIMITS["audios"]]
+    body.update(_happywan_options(prompt, duration=duration, aspect_ratio=aspect_ratio, resolution=resolution,
+                                  generate_audio=generate_audio, sample_count=sample_count, output_format=output_format))
+    return call("POST", "/generations/image-to-video", body, timeout=120)
+
+
+def submit_happywan_frames(first: dict | None, last: dict | None = None, prompt: str = "", *, duration: int = 5,
+                           aspect_ratio: str = "adaptive", resolution: str = "1080P", generate_audio: bool = True,
+                           sample_count: int = 1, output_format: str = "mp4") -> dict:
+    """HappyWan image to video, 首尾帧 mode (generation_mode "auto"): a first frame (BASE), a last frame
+    (LAST_FRAME), or both; prompt optional, no reference audio."""
+    images = ([{**first, "reference_type": "BASE"}] if first else []) \
+        + ([{**last, "reference_type": "LAST_FRAME"}] if last else [])
+    if not images:
+        raise ValueError("HappyWan frames mode needs a first or a last frame")
+    body = {"generation_mode": "auto", "reference_images": images}
+    body.update(_happywan_options(prompt, duration=duration, aspect_ratio=aspect_ratio, resolution=resolution,
+                                  generate_audio=generate_audio, sample_count=sample_count, output_format=output_format))
+    return call("POST", "/generations/image-to-video", body, timeout=120)
+
+
+def submit_happywan_video(prompt: str, videos: list[dict], *, mode: str = "reference", images: list[dict] = (),
+                          audios: list[dict] = (), duration: int = 5, aspect_ratio: str = "adaptive",
+                          resolution: str = "1080P", generate_audio: bool = True, sample_count: int = 1,
+                          output_format: str = "mp4") -> dict:
+    """HappyWan video to video: mode "reference" (参考生视频), "edit" (视频编辑: as long as the input, adaptive aspect)
+    or "extend" (视频延长: adaptive aspect). 1-10 reference videos (mp4/mov, 24-60 fps, at most 200 MB, 2-45 s,
+    45 s in total), up to 50 reference images and 10 reference audios."""
+    if mode not in ("reference", "edit", "extend"):
+        raise ValueError("HappyWan video mode is reference, edit or extend")
+    if not 1 <= len(videos) <= HAPPYWAN_LIMITS["videos"]:
+        raise ValueError("HappyWan video to video takes 1-10 reference videos")
+    body = {"generation_mode": mode, "reference_videos": [{**v, "reference_type": "BASE"} for v in videos]}
+    if images:
+        body["reference_images"] = [{**i, "reference_type": "BASE"} for i in images][:HAPPYWAN_LIMITS["images"]]
+    if audios:
+        body["reference_audios"] = list(audios)[:HAPPYWAN_LIMITS["audios"]]
+    if mode != "reference":
+        aspect_ratio = "adaptive"
+    if mode == "edit":
+        duration = AUTO_SECONDS
+    body.update(_happywan_options(prompt, duration=duration, aspect_ratio=aspect_ratio, resolution=resolution,
+                                  generate_audio=generate_audio, sample_count=sample_count, output_format=output_format))
+    return call("POST", "/generations/video-to-video", body, timeout=120)
+
+
 IMAGE_MODELS = ("gpt-image-2.6-flare", "gpt-image-2.6-sunburst")   # GPT-Image-2.6 Flare (page default) / Sunburst
 IMAGE_ASPECTS = ("1:1", "2:3", "3:4", "4:5", "9:16", "16:9", "5:4", "4:3", "3:2", "adaptive")
 IMAGE_RESOLUTIONS = ("1K", "2K", "4K")      # 4K is marked experimental; not sent with aspect "adaptive"

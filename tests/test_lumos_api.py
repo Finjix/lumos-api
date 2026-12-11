@@ -113,6 +113,19 @@ class SharedToken(Home):
         body = json_call.call_args_list[0].args[2]
         self.assertEqual((body["model"], body["generation_mode"]), (lumos.VIDEO_MODEL, "video_edit"))
 
+    def test_happywan_frames_body_matches_the_page(self):
+        # the body the image-to-video page sends in 首尾帧 mode (probed 2026-12-10), minus the page's isLoading flags
+        with patch.object(net, "json_call", return_value={"code": 0, "data": {}}) as json_call:
+            lumos.submit_happywan_frames({"media_id": "a"}, {"media_id": "b"}, "p", duration=lumos.AUTO_SECONDS)
+        url, body = json_call.call_args.args[1:3]
+        self.assertTrue(url.endswith("/generations/image-to-video"))
+        self.assertEqual(body, {"generation_mode": "auto", "reference_images": [
+            {"media_id": "a", "reference_type": "BASE"}, {"media_id": "b", "reference_type": "LAST_FRAME"}],
+            "prompt": "p", "generate_audio": True, "output_format": "mp4", "resolution": "1080P",
+            "aspect_ratio": "adaptive", "duration": -1, "sample_count": 1, "model": "happywan"})
+        with self.assertRaises(ValueError):
+            lumos.submit_happywan_frames({"media_id": "a"}, duration=46)
+
 
 class Trade(Home):
     GATEWAY = "upstream connect error or disconnect/reset before headers. reset reason: connection termination"
