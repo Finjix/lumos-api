@@ -4,26 +4,57 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from lumos_api import common, credentials, lumos, net  # noqa: E402
+from lumos_api import common, credentials, login, lumos, net  # noqa: E402
 
 
 class Home(unittest.TestCase):
     def setUp(self):
         self.folder = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.dict(os.environ, {"LUMOS_API_HOME": self.folder}))
-        lumos._TOKEN.update(value=None, expires=0.0)
-        self.addCleanup(lumos._TOKEN.update, value=None, expires=0.0)
 
 
 class Credentials(Home):
+    def test_unreadable_credentials_never_trigger_login_or_overwrite_the_store(self):
+        credentials.save_lumos_login("existing")
+        original = credentials.path().read_bytes()
+        with patch.object(credentials, "_open", side_effect=OSError("DPAPI")), \
+                patch.object(login, "_browser_login") as browser:
+            with self.assertRaisesRegex(common.StoreError, "decrypt"):
+                login.run()
+            browser.assert_not_called()
+        self.assertEqual(credentials.path().read_bytes(), original)
+        credentials.path().write_bytes(b"{invalid")
+        with self.assertRaises(common.StoreError):
+            credentials.save_secret("other", "value")
+        self.assertEqual(credentials.path().read_bytes(), b"{invalid")
+
+    def test_read_only_store_is_not_an_expired_login(self):
+        with patch.object(Path, "open", side_effect=PermissionError), patch.object(login, "_browser_login") as browser:
+            with self.assertRaisesRegex(common.StoreError, "sandbox"):
+                login.run()
+            browser.assert_not_called()
+
+    def test_doctor_checks_the_shared_store_offline(self):
+        credentials.save_lumos_login("secret-refresh")
+        credentials.save_access_token("secret-access", time.time() + 120)
+        result = subprocess.run([sys.executable, "-B", "-m", "lumos_api", "doctor"], cwd=ROOT,
+                                env={**os.environ, "CLAUDECODE": "1"}, capture_output=True, encoding="utf-8", timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("client: claude", result.stdout)
+        self.assertIn("access token: cached", result.stdout)
+        self.assertNotIn("secret", result.stdout)
+        self.assertFalse((Path(self.folder) / "events.log").exists())
+
     def test_round_trip_is_encrypted(self):
         with self.assertRaises(credentials.MissingCredential):
             credentials.lumos_refresh_token()
@@ -81,6 +112,95 @@ class SharedToken(Home):
         self.assertEqual(lumos.access_token(), "from-another-process")
         self.assertEqual(self.trades, [])
 
+    def test_running_worker_sees_peer_refresh_and_logout_without_a_401(self):
+        self.assertEqual(lumos.access_token(), "access-1")
+        credentials.save_access_token("from-peer", time.time() + 600)
+        self.assertEqual(lumos.access_token(), "from-peer")
+        credentials.forget_lumos_login()
+        with self.assertRaises(credentials.MissingCredential):
+            lumos.access_token()
+        self.assertEqual(self.trades, ["refresh-1"])
+
+    def test_direct_refresh_publishes_to_peers(self):
+        self.assertEqual(lumos.refresh(), "access-1")
+        self.assertEqual(credentials.access_token()[0], "access-1")
+        self.assertEqual(lumos.access_token(), "access-1")
+        self.assertEqual(self.trades, ["refresh-1"])
+
+    def test_explicit_refresh_only_publishes_for_the_same_login(self):
+        lumos._trade.side_effect = lambda token: (f"access-{token}", f"rotated-{token}")
+        lumos.refresh("refresh-1")
+        self.assertEqual(credentials.lumos_refresh_token(), "rotated-refresh-1")
+        self.assertEqual(lumos.refresh("unrelated"), "access-unrelated")
+        self.assertEqual(credentials.lumos_refresh_token(), "rotated-refresh-1")
+        self.assertEqual(credentials.access_token()[0], "access-refresh-1")
+
+    def test_simultaneous_access_refusals_have_one_refresh(self):
+        credentials.save_access_token("stale", time.time() + 60)
+        barrier = threading.Barrier(8, timeout=5)
+
+        def send(token):
+            if token == "stale":
+                barrier.wait()
+                raise net.HttpError(401, "expired", "u")
+            return token
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(lumos._authorized, [send] * 8))
+        self.assertEqual(results, ["access-1"] * 8)
+        self.assertEqual(self.trades, ["refresh-1"])
+
+    def test_same_token_returned_by_refresh_does_not_cause_a_refresh_storm(self):
+        # All requests used the very same cache entry before the first 401 arrived.
+        credentials.save_access_token("same", time.time() + 60)
+        lumos._trade.side_effect = lambda token: ("same", None)
+        barrier = threading.Barrier(8, timeout=5)
+
+        def request(_):
+            attempts = 0
+
+            def denied(token):
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    barrier.wait()
+                raise net.HttpError(401, "denied", "u")
+
+            with self.assertRaisesRegex(RuntimeError, "after refresh"):
+                lumos._authorized(denied)
+            return attempts
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            self.assertEqual(list(pool.map(request, range(8))), [2] * 8)
+        lumos._trade.assert_called_once_with("refresh-1")
+
+    def test_login_uses_existing_access_and_never_writes_a_stale_refresh_back(self):
+        credentials.save_access_token("shared", time.time() + 600)
+        user = {"name": "worker", "user_id": "1"}
+
+        def lookup(*args, **kwargs):
+            self.assertEqual(kwargs["headers"]["Authorization"], "LumosBearer shared")
+            credentials.save_lumos_login("rotated")
+            credentials.save_access_token("new-access", time.time() + 600)
+            return {"data": user}
+
+        with patch.object(net, "json_call", side_effect=lookup), patch.object(login, "_browser_login") as browser:
+            self.assertEqual(login.run(), user)
+            browser.assert_not_called()
+        self.assertEqual(credentials.lumos_refresh_token(), "rotated")
+        self.assertEqual(credentials.lumos_user(), user)
+        self.assertEqual(lumos.access_token(), "new-access")
+        self.assertEqual(self.trades, [])
+
+    def test_repeated_api_401_after_successful_refresh_does_not_request_qr(self):
+        with patch.object(net, "json_call", side_effect=net.HttpError(401, "denied", "url")), \
+                patch.object(login, "_browser_login") as browser:
+            with self.assertRaisesRegex(RuntimeError, "access token") as caught:
+                login.run()
+            self.assertNotIsInstance(caught.exception, credentials.MissingCredential)
+            browser.assert_not_called()
+        self.assertEqual(len(self.trades), 2)
+
     def test_a_refused_token_picks_up_a_newer_shared_one(self):
         self.assertEqual(lumos.access_token(), "access-1")
         credentials.save_access_token("newer", time.time() + 600)        # another process traded meanwhile
@@ -130,6 +250,31 @@ class SharedToken(Home):
 class Trade(Home):
     GATEWAY = "upstream connect error or disconnect/reset before headers. reset reason: connection termination"
 
+    def test_unclear_refresh_errors_do_not_start_a_qr_login(self):
+        credentials.save_lumos_login("valid")
+        for response in (net.HttpError(403, "<html>blocked</html>", "url"),
+                         net.HttpError(400, '{"code":-1,"msg":"busy"}', "url"),
+                         net.HttpError(401, '{"code":-1,"msg":"upstream failed"}', "url"),
+                         (200, b'{"code":-1,"msg":"temporarily unavailable"}', {}), (200, b"oops", {})):
+            with self.subTest(response=response), patch.object(net, "request", side_effect=[response]), \
+                    patch.object(login, "_browser_login") as browser:
+                with self.assertRaises(RuntimeError) as caught:
+                    login.run()
+                self.assertNotIsInstance(caught.exception, credentials.MissingCredential)
+                browser.assert_not_called()
+
+    def test_refusal_redacts_server_echo_and_command_arguments(self):
+        rejected = "sensitive-token-value"
+        refusal = {"code": -1, "msg": f"refresh_token record {rejected} not found"}
+        with patch.object(net, "request", side_effect=net.HttpError(401, json.dumps(refusal), "u")), \
+                patch.object(sys, "argv", ["worker.py", "private-prompt"]):
+            with self.assertRaises(lumos.LoginRequired) as caught:
+                lumos._trade(rejected)
+        entry = Path(self.folder, "events.log").read_text(encoding="utf-8")
+        self.assertEqual(json.loads(entry)["login_id"], caught.exception.login_id)
+        self.assertNotIn(rejected[-8:], entry + str(caught.exception))
+        self.assertNotIn("private-prompt", entry)
+
     def test_rotated_cookie_is_read(self):
         headers = {"Set-Cookie": "a=1; Path=/\nlumos_refresh_token=r2; HttpOnly"}
         payload = json.dumps({"data": {"lumos_access_token": "acc"}}).encode()
@@ -173,6 +318,84 @@ class Trade(Home):
 
 
 class WaitForLogin(Home):
+    def test_login_starts_during_the_refused_refresh(self):
+        credentials.save_lumos_login("old")
+        started, scanning = threading.Event(), threading.Event()
+
+        def trade(token):
+            started.set()
+            self.assertTrue(scanning.wait(3))
+            raise lumos.LoginRequired("revoked")
+
+        with ThreadPoolExecutor(max_workers=1) as pool, patch.object(lumos, "_trade", side_effect=trade):
+            future = pool.submit(lumos.access_token, wait_for_login=5)
+            self.assertTrue(started.wait(3))
+            with common.locked("login"):
+                scanning.set()
+                with common.locked("token", timeout=3):
+                    credentials.save_lumos_login("new")
+                    lumos._share("recovered")
+            self.assertEqual(future.result(timeout=5), "recovered")
+
+    def test_only_a_confirmed_refusal_starts_browser_login(self):
+        credentials.save_lumos_login("revoked")
+        refusal = net.HttpError(401, '{"code":-1,"msg":"refresh_token record revoked not found"}', "url")
+        with patch.object(net, "request", side_effect=refusal), patch.object(login, "_browser_login") as browser:
+            login.run(timeout=20, open_image=False)
+            browser.assert_called_once_with(20, False)
+
+    def test_first_login_can_finish_user_lookup_while_another_thread_waits(self):
+        waiting = threading.Event()
+
+        def observe(kind, **kwargs):
+            if kind == "wait-for-login":
+                waiting.set()
+
+        with ThreadPoolExecutor(max_workers=1) as pool, patch.object(lumos, "event", side_effect=observe), \
+                patch.object(lumos, "_trade", return_value=("access-from-qr", None)) as trade, \
+                patch.object(net, "json_call", return_value={"data": {"user_id": "u"}}):
+            with common.locked("login"):
+                future = pool.submit(lumos.access_token, wait_for_login=3)
+                self.assertTrue(waiting.wait(2))
+                self.assertEqual(login._finish("first")["user_id"], "u")
+            self.assertEqual(future.result(timeout=3), "access-from-qr")
+            trade.assert_called_once_with("first")
+
+    def test_parallel_login_and_auth_across_interpreters_trade_only_once(self):
+        credentials.save_lumos_login("refresh-1")
+        script = """
+import sys, time
+from lumos_api import common, login, lumos, net
+def trade(token):
+    with (common.home() / "trades").open("a") as stream:
+        print(token, file=stream)
+    time.sleep(.2)
+    return "shared-access", "rotated"
+def lookup(method, url, **kwargs):
+    assert kwargs["headers"]["Authorization"] == "LumosBearer shared-access"
+    return {"data": {"user_id": "u", "name": "test"}}
+lumos._trade = trade
+net.json_call = lookup
+sys.stdin.readline()
+user = login.run(timeout=5) if sys.argv[1] == "login" else lumos.user()
+assert user["user_id"] == "u"
+"""
+        workers = []
+        for action in ["login", "auth"] * 3:
+            child = subprocess.Popen([sys.executable, "-B", "-c", script, action], cwd=ROOT,
+                                     stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            workers.append(child)
+            self.addCleanup(child.communicate)
+        for child in workers:
+            child.stdin.write("go\n")
+            child.stdin.flush()
+        for child in workers:
+            _, stderr = child.communicate(timeout=15)
+            self.assertEqual(child.returncode, 0, stderr)
+        self.assertEqual(Path(self.folder, "trades").read_text().splitlines(), ["refresh-1"])
+        self.assertEqual(credentials.lumos_refresh_token(), "rotated")
+        self.assertEqual(credentials.access_token()[0], "shared-access")
+
     def test_a_refused_login_waits_for_the_login_in_progress(self):
         credentials.save_lumos_login("revoked", {})
         script = ("import sys, time; sys.path.insert(0, sys.argv[1]); from lumos_api import common, credentials, lumos\n"
@@ -190,6 +413,37 @@ class WaitForLogin(Home):
         with patch.object(lumos, "_trade", side_effect=lumos.LoginRequired("revoked")):
             with self.assertRaises(lumos.LoginRequired):
                 lumos.access_token()
+
+
+class ResumeGeneration(Home):
+    def setUp(self):
+        super().setUp()
+        credentials.save_lumos_login("old-login")
+        refusal = net.HttpError(401, '{"code":-1,"msg":"refresh_token record old-login not found"}', "u")
+        self.refresh = self.enterContext(patch.object(net, "request", side_effect=refusal))
+        self.warning = self.enterContext(patch.object(lumos, "log"))
+
+    def test_a_late_scan_resumes_only_the_original_generation(self):
+        credentials.save_access_token("old-access", time.time() + 60)
+        result = {"status": "Succeeded", "generations": {"media_result": [{"media_url": "test"}]}}
+        replies = [net.HttpError(401, "expired", "u"), {"data": result}]
+
+        def other_desktop(_):
+            with common.locked("login"), common.locked("token"):
+                credentials.save_lumos_login("new-login")
+                credentials.save_access_token("new-access", time.time() + 60)
+
+        with patch.object(net, "json_call", side_effect=replies) as poll, patch.object(time, "sleep", side_effect=other_desktop):
+            self.assertEqual(lumos.wait("job-123", timeout=20), result)
+        self.assertIn("job-123", self.warning.call_args.args[0])
+        self.refresh.assert_called_once()
+        self.assertEqual([c.args[:2] for c in poll.call_args_list], [("GET", lumos.SERVER + "/generations/job-123")] * 2)
+        self.assertEqual(poll.call_args.kwargs["headers"]["Authorization"], "LumosBearer new-access")
+
+    def test_revoked_login_respects_existing_job_timeout(self):
+        with self.assertRaisesRegex(TimeoutError, "job-123"):
+            lumos.wait("job-123", timeout=0)
+        self.refresh.assert_called_once()
 
 
 class Lock(Home):

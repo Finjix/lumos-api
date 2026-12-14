@@ -14,6 +14,15 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
+class StoreError(RuntimeError):
+    """The shared store is inaccessible. A fresh QR login would only disrupt other clients."""
+
+    def __init__(self, path: Path, operation: str):
+        super().__init__(f"cannot {operation} {path} in the shared Lumos store. Use the same Windows user and "
+                         "system Python as the other desktop app, with read/write access to the shared folder. "
+                         "Check LUMOS_API_HOME and sandbox permissions. Do not scan a new QR code.")
+
+
 def home() -> Path:
     """Per-user Lumos settings (credentials, access token, login browser profile); LUMOS_API_HOME overrides it.
 
@@ -53,17 +62,20 @@ def read(path: Path):
 def write(path: Path, value) -> Path:
     """Atomic UTF-8 JSON write."""
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + f".{os.getpid()}.{threading.get_ident()}.partial")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-    for attempt in range(50):           # Windows refuses the replace while another process is reading the file
-        try:
-            os.replace(temporary, path)
-            return path
-        except PermissionError:
-            if attempt == 49:
-                raise
-            time.sleep(.1)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        for attempt in range(50):       # Windows refuses the replace while another process is reading the file
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError:
+                if attempt == 49:
+                    raise
+                time.sleep(.1)
+    except OSError as error:
+        raise StoreError(path, "write") from error
     return path
 
 
@@ -74,6 +86,15 @@ def log(message: str) -> None:
 EVENTS_LIMIT = 2 * 1024 * 1024
 
 
+def client() -> str:
+    """Best-effort origin for diagnostics. Never include arguments, prompts or environment values."""
+    if "CLAUDECODE" in os.environ or "CLAUDE_CODE_ENTRYPOINT" in os.environ:
+        return "claude"
+    if "CODEX_THREAD_ID" in os.environ or "CODEX_SESSION_ID" in os.environ:
+        return "codex"
+    return "other"
+
+
 def event(kind: str, **detail) -> None:
     """Append one line to <home>/events.log (logins, token trades, refusals) so a lost login can be traced to the
     process that caused it. Never raises."""
@@ -82,9 +103,10 @@ def event(kind: str, **detail) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists() and path.stat().st_size > EVENTS_LIMIT:
             os.replace(path, path.with_suffix(".log.1"))
+        script = Path(sys.argv[0])
         row = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "pid": os.getpid(), "event": kind,
-               "user": os.environ.get("USERNAME") or os.environ.get("USER"),
-               "command": " ".join(sys.argv)[:200], **detail}
+               "client": client(), "command": script.parent.name if script.name == "__main__.py" else script.name,
+               **detail}
         with path.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(row, ensure_ascii=False) + "\n")
     except Exception:
@@ -103,6 +125,7 @@ _GUARD = threading.Lock()
 @contextmanager
 def locked(name: str, timeout: float = 120):
     """Exclusive across processes and threads, re-entrant within a thread; the OS drops it if the process dies."""
+    deadline = time.monotonic() + timeout
     with _GUARD:
         thread_lock = _THREAD_LOCKS.setdefault(name, threading.RLock())
     if not thread_lock.acquire(timeout=timeout):
@@ -116,9 +139,12 @@ def locked(name: str, timeout: float = 120):
                 _HELD[name] -= 1
             return
         path = home() / f"{name}.lock"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a+b") as stream:
-            deadline = time.monotonic() + timeout
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            stream = path.open("a+b")
+        except OSError as error:
+            raise StoreError(path, "open") from error
+        with stream:
             while True:
                 try:
                     stream.seek(0)
@@ -130,9 +156,10 @@ def locked(name: str, timeout: float = 120):
                         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
                 except OSError:
-                    if time.monotonic() > deadline:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
                         raise LockTimeout(f"timed out waiting for {path} (another process holds it)") from None
-                    time.sleep(.1)
+                    time.sleep(min(.1, remaining))
             _HELD[name] = 1
             try:
                 yield

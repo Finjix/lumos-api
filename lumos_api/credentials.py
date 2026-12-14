@@ -9,9 +9,10 @@ from __future__ import annotations
 import base64
 import os
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from lumos_api.common import event, home, locked, old_homes, read, write
+from lumos_api.common import StoreError, event, home, locked, old_homes, read, write
 
 # Tools that kept their own login before lumos-api: their stores are imported once into the shared one.
 LEGACY_HOMES = (("VIDEO_RESKIN_HOME", "video-reskin"), ("VIDEO_BOOMER_HOME", "video-boomer"))
@@ -19,7 +20,7 @@ REFRESH_KEY = "lumos_refresh_token"
 
 
 class MissingCredential(RuntimeError):
-    """A missing or unreadable login."""
+    """No usable login exists. Inaccessible storage raises StoreError instead."""
 
 
 def path():
@@ -56,8 +57,12 @@ def _seal(text: str) -> str:
 
 
 def _open(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("invalid credential")
     kind, _, payload = value.partition(":")
-    raw = base64.b64decode(payload)
+    if kind not in ("dpapi", "plain") or not payload or (kind == "dpapi" and os.name != "nt"):
+        raise ValueError("invalid or unsupported credential format")
+    raw = base64.b64decode(payload, validate=True)
     return (_dpapi(raw, False) if kind == "dpapi" else raw).decode("utf-8")
 
 
@@ -85,7 +90,10 @@ def _legacy_rows() -> dict:
 
 def _load() -> dict:
     try:
-        return read(path())
+        data = read(path())
+        if not isinstance(data, dict):
+            raise ValueError("invalid credential file")
+        return data
     except FileNotFoundError:
         if os.environ.get("LUMOS_API_HOME"):
             return {}
@@ -97,8 +105,9 @@ def _load() -> dict:
                 write(path(), imported)
                 event("import", sources=sorted({row["imported_from"] for row in imported.values()}))
             return imported
-    except (OSError, ValueError):
-        return {}
+    except (OSError, ValueError) as error:
+        # Never replace a temporarily unreadable file with an empty store.
+        raise StoreError(path(), "read") from error
 
 
 def _store(key: str, secret: str | None, **extra):
@@ -112,13 +121,14 @@ def _store(key: str, secret: str | None, **extra):
 
 
 def _get(key: str) -> tuple[str | None, dict]:
-    row = _load().get(key)
-    if not row:
+    data = _load()
+    if key not in data:
         return None, {}
+    row = data[key]
     try:
         return _open(row["value"]), row
-    except (OSError, ValueError, KeyError):
-        return None, row
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise StoreError(path(), "decrypt") from error
 
 
 def get_secret(key: str) -> str | None:
@@ -142,32 +152,66 @@ def lumos_user() -> dict:
 
 def save_lumos_login(token: str, user: dict | None = None):
     """Store the refresh token; keeps the stored user name when `user` is not given."""
-    with locked("credentials"):
+    with locked("token"), locked("credentials"):
         known = lumos_user() if user is None else {k: user.get(k) for k in ("user_id", "name")}
+        forget_access_token()
         _store(REFRESH_KEY, token, user=known)
 
 
-def forget_lumos_login():
+def update_lumos_user(user: dict):
+    """Update only metadata. A concurrent refresh may have rotated the credential during the user lookup."""
     with locked("credentials"):
-        _store(REFRESH_KEY, None)
+        data = _load()
+        row = data.get(REFRESH_KEY)
+        if row and user:
+            known = {k: user.get(k) for k in ("user_id", "name")}
+            if row.get("user") != known:
+                row["user"] = known
+                write(path(), data)
+
+
+def forget_lumos_login():
+    with locked("token"), locked("credentials"):
         forget_access_token()
+        _store(REFRESH_KEY, None)
+
+
+@dataclass(frozen=True)
+class AccessToken:
+    value: str = field(repr=False)
+    expires: float
+    revision: str
+
+
+def cached_access() -> AccessToken | None:
+    """One atomic snapshot. Old clients' files have no revision."""
+    try:
+        row = read(token_path())
+        return AccessToken(_open(row["value"]), float(row["expires"]), row.get("revision", ""))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise StoreError(token_path(), "read or decrypt") from error
 
 
 def access_token() -> tuple[str | None, float]:
-    """The shared access token and when it should be traded again (epoch seconds); (None, 0) if there is none."""
-    try:
-        row = read(token_path())
-        return _open(row["value"]), float(row["expires"])
-    except (OSError, ValueError, KeyError, TypeError):
-        return None, 0.0
+    """The shared access token and its expiry (epoch seconds), or (None, 0) if there is none."""
+    cached = cached_access()
+    return (cached.value, cached.expires) if cached else (None, 0.0)
 
 
-def save_access_token(value: str, expires: float):
-    with locked("credentials"):
-        write(token_path(), {"value": _seal(value), "expires": expires,
+def save_access_token(value: str, expires: float) -> AccessToken:
+    # The server can return the same token string. Peers still need to recognize a completed refresh.
+    cached = AccessToken(value, expires, os.urandom(8).hex())
+    with locked("token"), locked("credentials"):
+        write(token_path(), {"value": _seal(value), "expires": expires, "revision": cached.revision,
                              "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"), "pid": os.getpid()})
+    return cached
 
 
 def forget_access_token():
-    with locked("credentials"):
-        token_path().unlink(missing_ok=True)
+    with locked("token"), locked("credentials"):
+        try:
+            token_path().unlink(missing_ok=True)
+        except OSError as error:
+            raise StoreError(token_path(), "clear") from error

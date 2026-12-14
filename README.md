@@ -2,16 +2,21 @@
 
 Lumos（Legil）的登录凭证和 HTTP 调用，供本机所有工作流（video-reskin、video-boomer……）共用。
 
-以前每个工作流各自扫码登录、各自换 access token，同时运行时会互相挤掉。现在：
+## Claude 和 ChatGPT 桌面端同时运行
 
-- **一份登录**：refresh token（DPAPI 加密）存在 `%USERPROFILE%\.lumos-api\credentials.json`，环境变量 `LUMOS_API_HOME` 可覆盖。不放在 `%APPDATA%`：Claude 和 Codex 桌面版都是 MSIX 应用，Windows 会把它们启动的进程写进 AppData 的文件重定向到各自私有的副本（`%LOCALAPPDATA%\Packages\<应用>\LocalCache\Roaming\...`），放在那里等于每个应用一份登录；用户目录本身不受影响。首次使用时自动导入旧存储里最新的登录和其他密钥（`%APPDATA%\lumos-api\`、各应用的重定向副本，以及更早的 `video-reskin`、`video-boomer` 目录）。
-- **一个 access token**：换到的 access token 存在 `token.json`，所有进程共用；换 token 在跨进程锁（`token.lock`）里进行。某个进程收到 401 时，先看别的进程是否已经换了新的，有就直接用，不会再换一次把别人挤掉。服务端若在刷新时轮换 refresh token，新值会写回共享存储。
-- **同一时间只有一个扫码登录**（`login.lock`）：第二个 `login` 会等第一个结束后直接用它的结果；已存的登录仍有效时不弹二维码。
-- **Lumos 每个账号只保留最新的一次登录**：任何地方（另一个工作流、另一台电脑、手机里打开的 Lumos 页面）的新扫码登录都会让之前的 refresh token 失效（刷新时返回 401 `refresh_token record ... not found`）。所以：
-  - 网关偶发的 403（`upstream connect error ... connection termination`）只是断连，会重试并报网络错误，不再误报成“登录已失效”，免得工作流为此重新扫码、把别人挤掉。
-  - 登录失效时如果另一个进程正在扫码登录，会等那次登录完成后直接用它的结果，不会再发起第二次登录。
-  - 登录后会回读共享存储，确认新的登录确实写进去了；写不进去（例如进程被沙箱隔离在这个目录之外）会直接报错，而不是悄悄只在本进程里生效。
-- **事件日志** `events.log`（在同一目录）：每次扫码登录、换 token、被拒绝都会记一行（时间、进程号、命令、token 末 8 位），掉线时可以查出是哪个进程、哪次登录造成的。
+**同一台机器用同一个 Windows 用户、同一份登录。** 两端可以并行跑生成任务。新扫码可能让同账号原来的 refresh token 失效，刷新时会收到 401 和 `refresh_token record ... not found`。避免各自扫码、复制凭据或给每个项目单独设登录目录。
+
+1. 在两个桌面端各运行 `python -m lumos_api doctor`。它只检查本地环境。核对系统 Python、模块来源和 `shared folder`，默认目录是 `%USERPROFILE%\.lumos-api`。两端都应能打开共享锁、解密已保存的登录。`needs refresh` 只表示短期缓存需要更新。
+2. 用 `python -m lumos_api auth` 在线确认账号。若提示无法打开锁、读写文件或解密，先检查沙箱权限和 `LUMOS_API_HOME`。在桌面端获准使用当前 Windows 用户、能读写共享目录的系统 Python 后重试原命令。重新扫码无法修复权限问题。
+3. 仅在确实缺少登录或服务端明确拒绝刷新凭据时，在**一端**运行 `python -m lumos_api login --timeout 1800`。另一端会复用这次登录。网关故障或响应异常时稍后重试，不清空凭据。
+
+已经提交的任务若在 `lumos.wait(generation_id)` 期间遇到刷新凭据被撤销，会提示登录，并在原超时内等待共享登录更新。登录恢复后继续查询同一个任务。若已超时，用原 `generation_id` 再调用 `lumos.wait`，避免重复提交和计费。
+
+## 共享机制和排查
+
+- Windows 下 `credentials.json` 和 `token.json` 分别保存用 DPAPI 加密的 refresh token 和 access token。MSIX 应用可能将 AppData 写入各自的私有副本，因此默认目录位于用户目录下。首次使用默认目录时自动导入旧存储中最新的登录和其他密钥，来源包括 `%APPDATA%\lumos-api`、应用重定向的副本及旧的 `video-reskin`、`video-boomer` 目录。
+- 每次请求前在 `token.lock` 内读取共享缓存。过期或收到 401 时，先比较缓存版本。即使刷新后令牌字符串相同，其他进程也能认出这次更新。轮换的 refresh token 会写回共享存储。任务可并行执行，扫码由 `login.lock` 协调。等待扫码的进程会释放令牌锁。
+- 同目录的 `events.log` 记录时间、进程号、入口脚本、按环境变量推断的客户端和登录凭据的哈希摘要。可对照 `trade-refused`、`login-qr-start`、`login`、`generation-resumed` 的时间。其他机器或网页上的登录不会出现在本机日志中。旧版日志可能包含服务端回显的凭据及完整命令参数，请勿直接分享。
 
 ## 安装
 
@@ -33,7 +38,7 @@ python -m lumos_api login --no-open --timeout 1800
 python -m lumos_api auth
 ```
 
-`auth --forget-login` 删除已存的登录。
+`auth --forget-login` 会同时清除两个桌面端共用的登录和短期缓存。仅在确实要退出时使用。
 
 ## 代码里使用
 

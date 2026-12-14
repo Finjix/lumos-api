@@ -8,25 +8,27 @@ newer one that another process already traded for, so concurrent tools never pus
 """
 from __future__ import annotations
 
+import hashlib
 import mimetypes
 import re
-import threading
 import time
 from pathlib import Path
+from typing import Never
 
 from lumos_api import credentials, net
-from lumos_api.common import LockTimeout, event, locked
+from lumos_api.common import LockTimeout, event, locked, log
 
 BASE = "https://lumos.diandian.info"
 SERVER = BASE + "/legil/server"
 DONE = {"Succeeded", "Failed", "PartiallySucceeded", "Cancelled"}
 TOKEN_LIFETIME = 20 * 60            # traded again well before the ~30 minute expiry
-_TOKEN = {"value": None, "expires": 0.0}
-_LOCK = threading.Lock()
+LOGIN_WAIT = 1800
 
 
 class LoginRequired(credentials.MissingCredential):
-    pass
+    def __init__(self, message: str, *, login_id: str | None = None):
+        super().__init__(message)
+        self.login_id = login_id
 
 
 class GenerationFailed(RuntimeError):
@@ -36,8 +38,24 @@ class GenerationFailed(RuntimeError):
         self.generation = generation
 
 
-def _tail(token: str | None) -> str:
-    return (token or "")[-8:]
+def _login_id(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()[:12]
+
+
+def _refresh_error(token: str, status: int, reply) -> Never:
+    # The service includes the entire refresh token in its "record ... not found" error.
+    # Never copy the response to logs or exceptions. A proxy error must not start a QR login.
+    login_id = _login_id(token)
+    if isinstance(reply, dict) and status in (200, 400, 401, 403):
+        message = str(reply.get("msg") or reply.get("message") or reply.get("error") or "").lower()
+        mentions_token = re.search(r"refresh[_ -]?token", message)
+        refusal = re.search(r"not found|invalid|expired|revoked|失效|过期|不存在", message)
+        if refusal and (mentions_token or (status == 401 and "code" in reply)):
+            event("trade-refused", status=status, login_id=login_id)
+            raise LoginRequired("the Lumos login expired or was revoked. Run login on just one desktop "
+                                "(Feishu QR code)", login_id=login_id) from None
+    event("trade-error", status=status, login_id=login_id)
+    raise RuntimeError(f"unexpected Lumos refresh response (HTTP {status}). Retry later without a new QR login") from None
 
 
 def _trade(token: str) -> tuple[str, str | None]:
@@ -55,37 +73,45 @@ def _trade(token: str) -> tuple[str, str | None]:
             break
         except net.HttpError as error:
             if error.gateway:
-                event("trade-gateway-error", status=error.status, body=error.body[:160], token=_tail(token))
+                event("trade-gateway-error", status=error.status, login_id=_login_id(token))
                 if attempt < 3:
                     time.sleep(delay); delay *= 2
                     continue
-                raise RuntimeError(f"Lumos auth gateway unavailable ({error}); retry later, the login itself is fine") from None
-            event("trade-refused", status=error.status, body=error.body[:200], token=_tail(token))
-            if error.status in (400, 401, 403):
-                raise LoginRequired("the Lumos login expired or was revoked (a newer Lumos login of this account, "
-                                    "made elsewhere, replaces it): run login again (Feishu QR code)") from None
-            raise
-    value = net.decode_json(payload)
-    access = (value.get("data") or {}).get("lumos_access_token") if isinstance(value, dict) else None
-    if not access:
-        event("trade-refused", body=str(value)[:200], token=_tail(token))
-        raise LoginRequired(f"Lumos refused the stored login ({value}); run login again")
+                raise RuntimeError("Lumos auth gateway unavailable. Retry later without a new QR login") from None
+            try:
+                reply = net.decode_json(error.body.encode())
+            except ValueError:
+                reply = None
+            _refresh_error(token, error.status, reply)
+    try:
+        value = net.decode_json(payload)
+    except ValueError:
+        value = None
+    data = value.get("data") if isinstance(value, dict) else None
+    access = data.get("lumos_access_token") if isinstance(data, dict) else None
+    if not isinstance(access, str) or not access:
+        _refresh_error(token, 200, value)
     cookies = "\n".join(v for k, v in headers.items() if k.lower() == "set-cookie")
     rotated = re.search(r"(?:^|[\s,;])lumos_refresh_token=([^;,\s]+)", cookies)
     rotated = rotated.group(1) if rotated and rotated.group(1) != token else None
-    event("trade", token=_tail(token), rotated=_tail(rotated) or None)
+    event("trade", login_id=_login_id(token), rotated_to=_login_id(rotated) if rotated else None)
     return access, rotated
 
 
 def refresh(token: str | None = None) -> str:
-    """Trade a refresh token (the stored one by default) for an access token; a rotated stored token is kept."""
+    """Trade a refresh token. A refresh of the shared login always publishes its result to other processes."""
     with locked("token"):
-        stored = token is None
-        token = token or credentials.lumos_refresh_token()
-        access, rotated = _trade(token)
-        if rotated and stored:
-            credentials.save_lumos_login(rotated)
-        return access
+        if token is not None and token != credentials.get_secret(credentials.REFRESH_KEY):
+            return _trade(token)[0]
+        return _refresh_shared().value
+
+
+def _refresh_shared() -> credentials.AccessToken:
+    """Caller holds the token lock across the trade and publication."""
+    access, rotated = _trade(credentials.lumos_refresh_token())
+    if rotated:
+        credentials.save_lumos_login(rotated)
+    return _share(access)
 
 
 def login_in_progress() -> bool:
@@ -99,73 +125,74 @@ def login_in_progress() -> bool:
 
 def adopt(token: str, source: str = "qr") -> str:
     """Make a logged-in refresh token the shared login (and check that it really landed there); returns the access
-    token. `source` only labels the event log: "qr" for a new login, "stored" for reusing the shared one."""
+    token. `source` identifies the new login in the event log."""
     with locked("token"):
         access, rotated = _trade(token)
         saved = rotated or token
         credentials.save_lumos_login(saved, {})
         if credentials.lumos_refresh_token() != saved:
-            event("adopt-not-stored", token=_tail(saved), path=str(credentials.path()))
+            event("adopt-not-stored", login_id=_login_id(saved), path=str(credentials.path()))
             raise RuntimeError(f"the new Lumos login could not be stored in {credentials.path()}; other workflows will "
                                "not see it (is this process sandboxed away from that folder?)")
         _share(access)
-        event("login", source=source, token=_tail(saved), path=str(credentials.path()))
+        event("login", source=source, login_id=_login_id(saved), path=str(credentials.path()))
         return access
 
 
-def _share(access: str):
-    expires = time.time() + TOKEN_LIFETIME
-    credentials.save_access_token(access, expires)
-    _TOKEN.update(value=access, expires=expires)
+def _share(access: str) -> credentials.AccessToken:
+    return credentials.save_access_token(access, time.time() + TOKEN_LIFETIME)
 
 
-def access_token(force: bool = False, refused: str | None = None, *, wait_for_login: float = 1800) -> str:
-    """The shared access token. `force` trades for a new one, unless another process already replaced `refused`.
-
-    When the stored login is refused while another process is in the middle of a QR login, wait (outside the token
-    lock, which that login needs) for it and use its result, instead of failing: a failure here makes the calling
-    workflow start a second login, and that second login would revoke the first one."""
-    with _LOCK:
-        if not force and _TOKEN["value"] and time.time() < _TOKEN["expires"]:
-            return _TOKEN["value"]
-        for round in range(2):
-            with locked("token"):
-                value, expires = credentials.access_token()
-                if value and time.time() < expires and (not force or (refused and value != refused)):
-                    _TOKEN.update(value=value, expires=expires)
-                    return value
-                try:
-                    _share(refresh())
-                    return _TOKEN["value"]
-                except LoginRequired:
-                    if round or not login_in_progress():
-                        raise
-                    stale = credentials.lumos_refresh_token()
-            event("wait-for-login", token=_tail(stale))
-            with locked("login", timeout=wait_for_login):
-                pass
-            if credentials.lumos_refresh_token() == stale:
-                raise LoginRequired("the Lumos login expired or was revoked, and the login that was in progress "
-                                    "did not finish: run login again (Feishu QR code)")
-            force = False               # take the access token that login shared
-        raise LoginRequired("Lumos keeps refusing the login: run login again")
+def access_token(force: bool = False, refused: str | None = None, *, wait_for_login: float = LOGIN_WAIT) -> str:
+    """The shared access token. `force` trades for a new one, unless another process already replaced `refused`."""
+    return _acquire(wait_for_login, force=force, refused=refused).value
 
 
-def _authorized(send):
+def _acquire(wait_for_login: float, *, force: bool = False, refused: str | None = None,
+             revision: str | None = None) -> credentials.AccessToken:
+    """Re-read the file on every call. Another desktop may have replaced it during a long generation.
+    The token lock already serializes threads and processes. Never hold it while waiting for a QR scan, since
+    the login thread needs it to publish the result and look up the user."""
+    with locked("token"):
+        cached = credentials.cached_access()
+        if cached:
+            same = cached.value == refused and (revision is None or cached.revision == revision)
+            if time.time() < cached.expires and (not force or (refused and not same)):
+                return cached
+            if same:
+                credentials.forget_access_token()
+        if not login_in_progress():
+            try:
+                return _refresh_shared()
+            except credentials.MissingCredential:
+                # A login may have started while the refresh request was in flight.
+                if not login_in_progress():
+                    raise
+    event("wait-for-login")
+    with locked("login", timeout=wait_for_login):
+        # Re-entrant login lock: the caller now owns it and can refresh if the other login failed.
+        return _acquire(wait_for_login, force=force and refused is not None, refused=refused, revision=revision)
+
+
+def _authorized(send, *, wait_for_login: float = LOGIN_WAIT):
     """Run `send(access_token)`; on 401 retry once with a newer shared token (or a fresh trade)."""
-    used = None
+    used = _acquire(wait_for_login)
     for attempt in range(2):
-        used = access_token(force=attempt > 0, refused=used)
         try:
-            return send(used)
+            return send(used.value)
         except net.HttpError as error:
             if error.status != 401:
                 raise
-            event("access-refused", body=error.body[:160], url=error.url.split("?")[0][-60:])
-    raise LoginRequired("Lumos keeps refusing the login: run login again")
+            event("access-refused", status=error.status)
+        if attempt == 0:
+            used = _acquire(wait_for_login, force=True, refused=used.value, revision=used.revision)
+    # A successful refresh followed by another 401 is not a refusal of the refresh credential.
+    raise RuntimeError("Lumos still rejected the access token after refresh. Check service access before retrying, "
+                       "without a new QR login")
 
 
-def call(method: str, path: str, value=None, *, form: tuple[bytes, str] | None = None, timeout: float = 60):
+def call(method: str, path: str, value=None, *, form: tuple[bytes, str] | None = None, timeout: float = 60,
+         wait_for_login: float = LOGIN_WAIT):
     """A Legil server call; returns `data` of a `{"code": 0, "data": ...}` reply."""
     url = path if path.startswith("http") else SERVER + path
 
@@ -180,7 +207,7 @@ def call(method: str, path: str, value=None, *, form: tuple[bytes, str] | None =
         attempts = 1 if method == "POST" and path.startswith("/generations/") else 4
         return net.json_call(method, url, value, headers=headers, timeout=timeout, attempts=attempts)
 
-    reply = _authorized(send)
+    reply = _authorized(send, wait_for_login=wait_for_login)
     if isinstance(reply, dict) and reply.get("code") not in (0, None):
         raise RuntimeError(f"Lumos {path}: {reply.get('message') or reply.get('msg') or reply}")
     return reply.get("data") if isinstance(reply, dict) else reply
@@ -190,7 +217,10 @@ def user() -> dict:
     """The logged-in Lumos user ({"user_id", "name", ...})."""
     reply = _authorized(lambda token: net.json_call("GET", BASE + "/marauders-map/user",
                                                     headers={"Authorization": "LumosBearer " + token}))
-    return (reply.get("data") if isinstance(reply, dict) else None) or {}
+    data = reply.get("data") if isinstance(reply, dict) else None
+    if not isinstance(data, dict) or not data.get("user_id"):
+        raise RuntimeError("Lumos returned an unexpected user response. Retry without a new QR login")
+    return data
 
 
 def upload(path: Path, generation_type: str) -> dict:
@@ -407,24 +437,52 @@ def submit_image(prompt: str, images: list[dict] = (), *, model: str = IMAGE_MOD
     return call("POST", "/generations/text-to-image", body, timeout=120)
 
 
-def generation(generation_id: str) -> dict:
-    return call("GET", f"/generations/{generation_id}")
+def generation(generation_id: str, *, wait_for_login: float = LOGIN_WAIT) -> dict:
+    return call("GET", f"/generations/{generation_id}", wait_for_login=wait_for_login)
+
+
+def _wait_for_replacement(generation_id: str, rejected: str, deadline: float):
+    """A scan may start *after* the worker saw the refusal. Watch locally without retrying a revoked login."""
+    event("generation-paused", login_id=rejected)
+    log(f"Lumos login expired while waiting for generation {generation_id}. Run 'python -m lumos_api login' "
+        "on one desktop. This worker will resume polling the same generation when the shared login changes.")
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"generation {generation_id} is still waiting for a new Lumos login. "
+                               "After login, resume by generation ID without submitting again")
+        if _login_id(credentials.lumos_refresh_token()) != rejected:
+            event("generation-resumed")
+            return
+        time.sleep(min(2, remaining))
 
 
 def wait(generation_id: str, *, timeout: float = 3600, poll: float = 10, on_poll=None) -> dict:
-    """Poll until the generation finishes; raises GenerationFailed unless it succeeded."""
+    """Poll an existing job. A revoked login can be replaced by either desktop within the polling timeout."""
     deadline = time.monotonic() + timeout
     while True:
-        value = generation(generation_id)
+        try:
+            value = generation(generation_id, wait_for_login=max(0, deadline - time.monotonic()))
+        except LockTimeout:
+            if time.monotonic() < deadline:
+                raise
+            raise TimeoutError(f"generation {generation_id} timed out waiting for shared Lumos access. "
+                               "Resume by generation ID without submitting again") from None
+        except LoginRequired as error:
+            if not error.login_id:
+                raise
+            _wait_for_replacement(generation_id, error.login_id, deadline)
+            continue
         if on_poll:
             on_poll(value)
         if value.get("status") in DONE:
             if value["status"] != "Succeeded" or not result_urls(value):
                 raise GenerationFailed(value)
             return value
-        if time.monotonic() > deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise TimeoutError(f"generation {generation_id} still {value.get('status')} after {timeout / 60:.0f} min")
-        time.sleep(poll)
+        time.sleep(min(poll, remaining))
 
 
 def result_urls(value: dict) -> list[str]:

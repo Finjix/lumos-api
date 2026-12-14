@@ -4,7 +4,7 @@ The QR image is written to the settings folder and opened on screen; when Feishu
 it (and opens again) until the user scans or the time runs out.
 
 Only one login runs at a time on the machine (the `login` lock): a second caller waits for it and then uses the login
-it produced. A stored login that still works is reused without a QR code; `forget` drops it first.
+it produced. A stored login that still works is reused without a QR code.
 """
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import os
 import time
 
 from lumos_api import credentials, lumos
-from lumos_api.common import LockTimeout, event, home, locked, log
+from lumos_api.common import LockTimeout, StoreError, event, home, locked, log
 
 LOGIN_URL = lumos.BASE + "/login?redirect_uri=" + lumos.BASE + "/"
 QR_SCRIPT = """() => {
@@ -73,12 +73,17 @@ def run(timeout: float = 300, open_image: bool = True) -> dict:
     try:
         with locked("login", timeout=timeout + 60):
             try:
-                return _finish(credentials.lumos_refresh_token(), "stored")
+                # Use the normal shared cache and 401 recovery, including after waiting for another login.
+                # Reading a refresh token here and adopting it later could race with a rotation.
+                user = lumos.user()
             except credentials.MissingCredential:
-                pass
-            event("login-qr-start")
-            return _browser_login(timeout, open_image)
+                event("login-qr-start")
+                return _browser_login(timeout, open_image)
+            event("login-reused")
+            return _summary(user)
     except LockTimeout:
+        if not lumos.login_in_progress():
+            raise
         raise LoginTimeout("another Lumos login is still waiting for its QR scan; scan that one, then retry") from None
 
 
@@ -138,8 +143,14 @@ def _finish(token: str, source: str = "qr") -> dict:
     lumos.adopt(token, source)
     try:
         user = lumos.user()
+    except (credentials.MissingCredential, StoreError, LockTimeout):
+        raise
     except Exception as error:       # the login works; the name is only for the summary
         log(f"could not read the Lumos user name: {error}")
         user = {}
-    credentials.save_lumos_login(credentials.lumos_refresh_token(), user)
+    return _summary(user)
+
+
+def _summary(user: dict) -> dict:
+    credentials.update_lumos_user(user)
     return {"user_id": user.get("user_id"), "name": user.get("name")}
