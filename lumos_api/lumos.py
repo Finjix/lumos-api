@@ -457,7 +457,7 @@ def _wait_for_replacement(generation_id: str, rejected: str, deadline: float):
         time.sleep(min(2, remaining))
 
 
-def wait(generation_id: str, *, timeout: float = 3600, poll: float = 10, on_poll=None) -> dict:
+def wait(generation_id: str, *, timeout: float = 3600, poll: float = 60, on_poll=None) -> dict:
     """Poll an existing job. A revoked login can be replaced by either desktop within the polling timeout."""
     deadline = time.monotonic() + timeout
     while True:

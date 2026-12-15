@@ -415,6 +415,24 @@ assert user["user_id"] == "u"
                 lumos.access_token()
 
 
+class GenerationPolling(unittest.TestCase):
+    def test_default_interval_and_timeout(self):
+        with patch.object(lumos, "generation", return_value={"status": "Pending"}) as query, \
+                patch.object(lumos, "time") as clock:
+            clock.monotonic.return_value = 0
+
+            def advance(seconds):
+                self.assertEqual(seconds, 60)
+                clock.monotonic.return_value += seconds
+                self.assertLessEqual(clock.monotonic.return_value, 3600)
+
+            clock.sleep.side_effect = advance
+            with self.assertRaises(TimeoutError):
+                lumos.wait("job-123")
+            self.assertEqual(clock.monotonic.return_value, 3600)
+            self.assertEqual(query.call_count, 61)
+
+
 class ResumeGeneration(Home):
     def setUp(self):
         super().setUp()
