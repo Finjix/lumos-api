@@ -1,4 +1,4 @@
-"""Lumos / Legil web API for shared login, uploads, HappyWan image-to-video and video editing.
+"""Lumos / Legil web API for shared login, uploads, Magi-2 and HappyWan video generation.
 
 Authentication: the Feishu QR login leaves a long-lived `lumos_refresh_token` cookie; it is traded for a short-lived
 access token (`LumosBearer`, about 30 minutes). Every process on the machine shares one stored refresh token and one
@@ -234,6 +234,70 @@ def upload(path: Path, generation_type: str) -> dict:
     signed = call("POST", "/output-media-url", {"media_id": ticket["media_id"]})
     return {"media_path": ticket["media_path"], "media_id": ticket["media_id"], "media_url": signed["media_url"],
             "reference_type": "BASE"}
+
+
+MAGI_MODEL = "magi-2"
+MAGI_ASPECTS = ("21:9", "16:9", "4:3", "1:1", "3:4", "9:16")
+MAGI_SECONDS = (4, 30)           # slider range on the page, 1 s steps
+MAGI_FPS = 25                    # Magi-2 renders 25 fps
+MAGI_LIMITS = {"videos": 5, "images": 10, "video_mb": 190, "video_seconds": (2, 30), "audios": 5, "image_mb": 28,
+               "audio_mb": 14, "audio_seconds": (2, 30), "prompt": 15000}
+
+
+def _magi_options(prompt: str, *, duration: int, aspect_ratio: str, generate_audio: bool, enhance_prompt: bool) -> dict:
+    if not MAGI_SECONDS[0] <= int(duration) <= MAGI_SECONDS[1]:
+        raise ValueError(f"Magi-2 duration must be {MAGI_SECONDS[0]}-{MAGI_SECONDS[1]} s, got {duration}")
+    if aspect_ratio not in MAGI_ASPECTS:
+        raise ValueError(f"Magi-2 aspect ratio must be one of {MAGI_ASPECTS}, got {aspect_ratio}")
+    if len(prompt) > MAGI_LIMITS["prompt"]:
+        raise ValueError(f"Magi-2 prompt is limited to {MAGI_LIMITS['prompt']} characters")
+    return {"prompt": prompt, "generate_audio": generate_audio, "enhance_prompt": enhance_prompt,
+            "resolution": "1080p", "aspect_ratio": aspect_ratio, "duration": int(duration), "sample_count": 1,
+            "model": MAGI_MODEL}
+
+
+def submit_video_to_video(prompt: str, videos: list[dict], *, images: list[dict] = (), audios: list[dict] = (),
+                          duration: int = 5, aspect_ratio: str = "16:9", generate_audio: bool = True,
+                          enhance_prompt: bool = False) -> dict:
+    """Magi-2 video to video (the 视频生视频 page): 1-5 reference videos (mp4/mov, at most 190 MB, 2-30 s in total),
+    optional reference images and audios, prompt required; the output length is `duration`."""
+    if not 1 <= len(videos) <= MAGI_LIMITS["videos"]:
+        raise ValueError("Magi-2 video to video takes 1-5 reference videos")
+    if not prompt:
+        raise ValueError("Magi-2 video to video needs a prompt")
+    body = {"reference_videos": [{**v, "reference_type": "BASE"} for v in videos]}
+    if images:
+        body["reference_images"] = [{**i, "reference_type": "BASE"} for i in images][:MAGI_LIMITS["images"]]
+    if audios:
+        body["reference_audios"] = list(audios)[:MAGI_LIMITS["audios"]]
+    body.update(_magi_options(prompt, duration=duration, aspect_ratio=aspect_ratio, generate_audio=generate_audio,
+                              enhance_prompt=enhance_prompt))
+    return call("POST", "/generations/video-to-video", body, timeout=120)
+
+
+def submit_image_to_video(prompt: str, images: list[dict], *, audios: list[dict] = (), duration: int = 5,
+                          aspect_ratio: str = "16:9", generate_audio: bool = True, enhance_prompt: bool = False) -> dict:
+    """Magi-2 image to video, 参考图片 mode: 1-10 reference images (+ up to 5 reference audios), prompt required."""
+    if not 1 <= len(images) <= MAGI_LIMITS["images"]:
+        raise ValueError("Magi-2 reference mode takes 1-10 images")
+    if not prompt:
+        raise ValueError("Magi-2 reference mode needs a prompt")
+    body = {"generation_mode": "image", "reference_images": [{**i, "reference_type": "BASE"} for i in images]}
+    if audios:
+        body["reference_audios"] = list(audios)[:MAGI_LIMITS["audios"]]
+    body.update(_magi_options(prompt, duration=duration, aspect_ratio=aspect_ratio, generate_audio=generate_audio,
+                              enhance_prompt=enhance_prompt))
+    return call("POST", "/generations/image-to-video", body, timeout=120)
+
+
+def submit_frames_to_video(first: dict, last: dict | None = None, prompt: str = "", *, duration: int = 5,
+                           aspect_ratio: str = "16:9", generate_audio: bool = True, enhance_prompt: bool = False) -> dict:
+    """Magi-2 image to video, 首尾帧 mode: a first frame (BASE) and an optional last frame (LAST_FRAME); prompt optional."""
+    images = [{**first, "reference_type": "BASE"}] + ([{**last, "reference_type": "LAST_FRAME"}] if last else [])
+    body = {"generation_mode": "frames", "reference_images": images}
+    body.update(_magi_options(prompt, duration=duration, aspect_ratio=aspect_ratio, generate_audio=generate_audio,
+                              enhance_prompt=enhance_prompt))
+    return call("POST", "/generations/image-to-video", body, timeout=120)
 
 
 HAPPYWAN_MODEL = "happywan"

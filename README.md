@@ -42,7 +42,16 @@ python -m lumos_api auth
 
 ## 代码里使用
 
-仅支持 HappyWan，输出分辨率可选 `480P`、`720P`、`1080P`，默认 `1080P`。
+支持 Magi-2 和 HappyWan 两个视频模型。
+
+Magi-2（`model: magi-2`）只出 1080p，时长 4–30 秒，宽高比 21:9、16:9、4:3、1:1、3:4、9:16，输出 25 fps（`lumos.MAGI_FPS`）。
+
+- `submit_image_to_video` 是参考图片模式，接受 1–10 张参考图片和最多 5 段参考音频，必须带提示词。
+- `submit_frames_to_video` 是首尾帧模式，接受首帧和可选的尾帧。
+- `submit_video_to_video` 接受 1–5 段参考视频，可带参考图片和音频，输出时长由 `duration` 决定。
+- 提示词增强（`enhance_prompt`）默认关闭。
+
+HappyWan（`model: happywan`）输出分辨率可选 `480P`、`720P`、`1080P`，默认 `1080P`。
 
 - 图生视频用 `lumos.upload(path, "image-to-video")` 上传图片。`submit_happywan_frames` 接受首帧、尾帧或首尾两帧，`submit_happywan_reference` 接受 1–50 张参考图片。时长可选 2–45 秒，或传 `lumos.AUTO_SECONDS` 让模型决定。
 - 视频编辑用 `lumos.upload(path, "video-to-video")` 上传素材。`submit_happywan_video` 仅支持 `mode="edit"`，默认即为编辑。输出沿用输入视频的时长和宽高比，传入的 `duration` 和 `aspect_ratio` 会被忽略。

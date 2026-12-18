@@ -274,6 +274,34 @@ class SharedToken(Home):
             lumos.submit_happywan_frames({"media_id": "a"}, duration=46)
 
 
+    def test_magi_reference_images_generate_video(self):
+        with patch.object(lumos, "call") as post:
+            lumos.submit_image_to_video("p", [{"media_id": "a"}], duration=8, aspect_ratio="9:16")
+        method, path, body = post.call_args.args
+        self.assertEqual((method, path), ("POST", "/generations/image-to-video"))
+        self.assertEqual(body, {"generation_mode": "image", "reference_images": [
+            {"media_id": "a", "reference_type": "BASE"}], "prompt": "p", "generate_audio": True,
+            "enhance_prompt": False, "resolution": "1080p", "aspect_ratio": "9:16", "duration": 8,
+            "sample_count": 1, "model": "magi-2"})
+        with patch.object(lumos, "call") as post:
+            for bad in (dict(duration=3), dict(duration=31), dict(aspect_ratio="adaptive")):
+                with self.subTest(**bad), self.assertRaises(ValueError):
+                    lumos.submit_image_to_video("p", [{"media_id": "a"}], **bad)
+            with self.assertRaises(ValueError):
+                lumos.submit_image_to_video("p", [{"media_id": str(i)} for i in range(11)])
+            post.assert_not_called()
+
+    def test_magi_frames_and_video_to_video(self):
+        with patch.object(lumos, "call") as post:
+            lumos.submit_frames_to_video({"media_id": "a"}, {"media_id": "b"})
+            lumos.submit_video_to_video("p", [{"media_id": "v"}], images=[{"media_id": "i"}])
+        (_, frames_path, frames), (_, v2v_path, v2v) = (c.args for c in post.call_args_list)
+        self.assertEqual((frames_path, frames["generation_mode"], frames["model"]),
+                         ("/generations/image-to-video", "frames", "magi-2"))
+        self.assertEqual([i["reference_type"] for i in frames["reference_images"]], ["BASE", "LAST_FRAME"])
+        self.assertEqual((v2v_path, v2v["model"]), ("/generations/video-to-video", "magi-2"))
+        self.assertEqual(v2v["reference_images"], [{"media_id": "i", "reference_type": "BASE"}])
+
 class Trade(Home):
     GATEWAY = "upstream connect error or disconnect/reset before headers. reset reason: connection termination"
 
