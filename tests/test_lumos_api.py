@@ -227,11 +227,38 @@ class SharedToken(Home):
 
     def test_generation_submissions_are_not_retried(self):
         with patch.object(net, "json_call", return_value={"code": 0, "data": {}}) as json_call:
-            lumos.submit_video_edit({"path": "clip.mp4"}, [], "Edit")
+            lumos.submit_happywan_video("Edit", [{"media_id": "v"}])
             lumos.call("GET", "/generations/1")
         self.assertEqual([c.kwargs["attempts"] for c in json_call.call_args_list], [1, 4])
-        body = json_call.call_args_list[0].args[2]
-        self.assertEqual((body["model"], body["generation_mode"]), (lumos.VIDEO_MODEL, "video_edit"))
+        url, body = json_call.call_args_list[0].args[1:3]
+        self.assertTrue(url.endswith("/generations/video-to-video"))
+        self.assertEqual((body["model"], body["generation_mode"]), ("happywan", "edit"))
+
+    def test_happywan_edit_preserves_input_timing_and_aspect(self):
+        with patch.object(lumos, "call") as post:
+            lumos.submit_happywan_video("Edit", [{"media_id": "v"}], mode="edit", images=[{"media_id": "i"}],
+                                        duration=5, aspect_ratio="16:9", generate_audio=False)
+        body = post.call_args.args[2]
+        self.assertEqual((body["duration"], body["aspect_ratio"]), (-1, "adaptive"))
+        self.assertEqual(body["reference_videos"], [{"media_id": "v", "reference_type": "BASE"}])
+        self.assertEqual(body["reference_images"], [{"media_id": "i", "reference_type": "BASE"}])
+        self.assertFalse(body["generate_audio"])
+
+    def test_happywan_rejects_other_video_modes_before_submission(self):
+        with patch.object(lumos, "call") as post:
+            for mode in ("reference", "extend"):
+                with self.subTest(mode=mode), self.assertRaises(ValueError):
+                    lumos.submit_happywan_video("p", [{"media_id": "v"}], mode=mode)
+            post.assert_not_called()
+
+    def test_happywan_reference_images_generate_video(self):
+        with patch.object(lumos, "call") as post:
+            lumos.submit_happywan_reference("p", [{"media_id": "a"}], duration=8, aspect_ratio="9:16")
+        method, path, body = post.call_args.args
+        self.assertEqual((method, path), ("POST", "/generations/image-to-video"))
+        self.assertEqual((body["model"], body["generation_mode"]), ("happywan", "reference"))
+        self.assertEqual(body["reference_images"], [{"media_id": "a", "reference_type": "BASE"}])
+        self.assertEqual((body["duration"], body["aspect_ratio"]), (8, "9:16"))
 
     def test_happywan_frames_body_matches_the_page(self):
         # the body the image-to-video page sends in 首尾帧 mode (probed 2026-12-10), minus the page's isLoading flags

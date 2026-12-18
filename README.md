@@ -42,8 +42,13 @@ python -m lumos_api auth
 
 ## 代码里使用
 
+仅支持 HappyWan，输出分辨率可选 `480P`、`720P`、`1080P`，默认 `1080P`。
+
+- 图生视频用 `lumos.upload(path, "image-to-video")` 上传图片。`submit_happywan_frames` 接受首帧、尾帧或首尾两帧，`submit_happywan_reference` 接受 1–50 张参考图片。时长可选 2–45 秒，或传 `lumos.AUTO_SECONDS` 让模型决定。
+- 视频编辑用 `lumos.upload(path, "video-to-video")` 上传素材。`submit_happywan_video` 仅支持 `mode="edit"`，默认即为编辑。输出沿用输入视频的时长和宽高比，传入的 `duration` 和 `aspect_ratio` 会被忽略。
+
 ```python
-from lumos_api import credentials, lumos, net
+from lumos_api import lumos, net
 
 media = lumos.upload(path, "image-to-video")
 started = lumos.submit_happywan_frames(media, None, prompt, duration=5, aspect_ratio="16:9")
@@ -51,9 +56,16 @@ done = lumos.wait(started["generation_id"])
 net.download(lumos.result_urls(done)[0], out)
 ```
 
+视频编辑示例
+
+```python
+video = lumos.upload(video_path, "video-to-video")
+started = lumos.submit_happywan_video(prompt, [video], mode="edit")
+```
+
 `lumos.wait` 默认立即查询一次任务状态，之后每 60 秒轮询一次，单次调用的超时时间为 60 分钟。可用 `poll` 和 `timeout` 分别调整轮询间隔和超时时间，单位均为秒。
 
-- `lumos`：`call`、`user`、`upload`、`generation`、`wait`、`result_urls`；Seedance 2.5（`submit_video_edit`、`submit_image_to_image`）、HappyWan（`submit_happywan_frames` 首尾帧、`submit_happywan_reference` 参考图片、`submit_happywan_video` 参考生视频/视频编辑/视频延长；2–45 秒或 `AUTO_SECONDS` 由模型定时长，480P/720P/1080P）、Magi-2（`submit_video_to_video`、`submit_image_to_video`、`submit_frames_to_video`）、GPT-Image-2.6（`submit_image`）。
+- `lumos`：`call`、`user`、`upload`、`generation`、`wait`、`result_urls`。
 - `credentials`：`MissingCredential`、`get_secret` / `save_secret`（其他服务密钥）、`forget_lumos_login`。
 - `login.run(timeout, open_image)`：飞书扫码登录，需要 `[login]` 依赖（playwright、pillow）和本机 Edge 或 Chrome。
 - `net`：带重试的 urllib 客户端（`json_call`、`request`、`multipart`、`download`、`HttpError`）。

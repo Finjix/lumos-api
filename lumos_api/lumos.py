@@ -1,5 +1,4 @@
-"""Lumos / Legil web API (the same calls the Legil pages make): login refresh, uploads, Seedance, Magi-2 and
-GPT-Image-2.6 generations and results.
+"""Lumos / Legil web API for shared login, uploads, HappyWan image-to-video and video editing.
 
 Authentication: the Feishu QR login leaves a long-lived `lumos_refresh_token` cookie; it is traded for a short-lived
 access token (`LumosBearer`, about 30 minutes). Every process on the machine shares one stored refresh token and one
@@ -237,92 +236,6 @@ def upload(path: Path, generation_type: str) -> dict:
             "reference_type": "BASE"}
 
 
-# Seedance 2.5 video edit, and image to image with every option given explicitly.
-VIDEO_MODEL = "doubao-seedance-2-5-260628"   # Seedance 2.5
-VIDEO_MIN_SECONDS = 4
-VIDEO_RESOLUTION = "1080p"          # Seedance 2.5 renders 480p, 720p or 1080p
-
-
-def submit_video_edit(video: dict, images: list[dict], prompt: str, *, resolution: str = VIDEO_RESOLUTION,
-                      model: str = VIDEO_MODEL) -> dict:
-    """Seedance 2.5 video edit (the fields the Legil page sends): one reference video of 4-30 s (at most 200 MB),
-    up to 30 reference images; the result is as long as the input (no duration), 480p/720p/1080p."""
-    body = {"reference_videos": [video], "reference_images": images, "generation_mode": "video_edit",
-            "prompt": prompt, "generate_audio": False, "resolution": resolution, "aspect_ratio": "adaptive",
-            "output_format": "mp4", "sample_count": 1, "model": model, "frame_count": -1}
-    return call("POST", "/generations/video-to-video", body, timeout=120)
-
-
-def submit_image_to_image(images: list[dict], prompt: str, *, model: str, aspect_ratio: str, resolution: str,
-                          quality: str) -> dict:
-    body = {"reference_images": images, "prompt": prompt, "aspect_ratio": aspect_ratio, "resolution": resolution,
-            "quality": quality, "output_format": "png", "background": "opaque", "output_compression": 100,
-            "sample_count": 1, "model": model}
-    return call("POST", "/generations/image-to-image", body, timeout=120)
-
-
-MAGI_MODEL = "magi-2"
-MAGI_ASPECTS = ("21:9", "16:9", "4:3", "1:1", "3:4", "9:16")
-MAGI_SECONDS = (4, 30)           # slider range on the page, 1 s steps
-MAGI_LIMITS = {"videos": 5, "images": 10, "video_mb": 190, "video_seconds": (2, 30), "audios": 5, "image_mb": 28, "audio_mb": 14, "audio_seconds": (2, 30), "prompt": 15000}
-
-
-def _magi_options(prompt: str, *, duration: int, aspect_ratio: str, generate_audio: bool, enhance_prompt: bool) -> dict:
-    if not MAGI_SECONDS[0] <= int(duration) <= MAGI_SECONDS[1]:
-        raise ValueError(f"Magi-2 duration must be {MAGI_SECONDS[0]}-{MAGI_SECONDS[1]} s, got {duration}")
-    if aspect_ratio not in MAGI_ASPECTS:
-        raise ValueError(f"Magi-2 aspect ratio must be one of {MAGI_ASPECTS}, got {aspect_ratio}")
-    if len(prompt) > MAGI_LIMITS["prompt"]:
-        raise ValueError(f"Magi-2 prompt is limited to {MAGI_LIMITS['prompt']} characters")
-    return {"prompt": prompt, "generate_audio": generate_audio, "enhance_prompt": enhance_prompt,
-            "resolution": "1080p", "aspect_ratio": aspect_ratio, "duration": int(duration), "sample_count": 1,
-            "model": MAGI_MODEL}
-
-
-def submit_video_to_video(prompt: str, videos: list[dict], *, images: list[dict] = (), audios: list[dict] = (),
-                          duration: int = 5, aspect_ratio: str = "16:9", generate_audio: bool = True,
-                          enhance_prompt: bool = False) -> dict:
-    """Magi-2 video to video (the 视频生视频 page): 1-5 reference videos (mp4/mov, at most 190 MB, 2-30 s in total),
-    optional reference images and audios, prompt required; the output length is `duration`."""
-    if not 1 <= len(videos) <= MAGI_LIMITS["videos"]:
-        raise ValueError("Magi-2 video to video takes 1-5 reference videos")
-    if not prompt:
-        raise ValueError("Magi-2 video to video needs a prompt")
-    body = {"reference_videos": [{**v, "reference_type": "BASE"} for v in videos]}
-    if images:
-        body["reference_images"] = [{**i, "reference_type": "BASE"} for i in images][:MAGI_LIMITS["images"]]
-    if audios:
-        body["reference_audios"] = list(audios)[:MAGI_LIMITS["audios"]]
-    body.update(_magi_options(prompt, duration=duration, aspect_ratio=aspect_ratio, generate_audio=generate_audio,
-                              enhance_prompt=enhance_prompt))
-    return call("POST", "/generations/video-to-video", body, timeout=120)
-
-
-def submit_image_to_video(prompt: str, images: list[dict], *, audios: list[dict] = (), duration: int = 5,
-                          aspect_ratio: str = "16:9", generate_audio: bool = True, enhance_prompt: bool = False) -> dict:
-    """Magi-2 image to video, 参考图片 mode: 1-10 reference images (+ up to 5 reference audios), prompt required."""
-    if not 1 <= len(images) <= MAGI_LIMITS["images"]:
-        raise ValueError("Magi-2 reference mode takes 1-10 images")
-    if not prompt:
-        raise ValueError("Magi-2 reference mode needs a prompt")
-    body = {"generation_mode": "image", "reference_images": [{**i, "reference_type": "BASE"} for i in images]}
-    if audios:
-        body["reference_audios"] = list(audios)[:MAGI_LIMITS["audios"]]
-    body.update(_magi_options(prompt, duration=duration, aspect_ratio=aspect_ratio, generate_audio=generate_audio,
-                              enhance_prompt=enhance_prompt))
-    return call("POST", "/generations/image-to-video", body, timeout=120)
-
-
-def submit_frames_to_video(first: dict, last: dict | None = None, prompt: str = "", *, duration: int = 5,
-                           aspect_ratio: str = "16:9", generate_audio: bool = True, enhance_prompt: bool = False) -> dict:
-    """Magi-2 image to video, 首尾帧 mode: a first frame (BASE) and an optional last frame (LAST_FRAME); prompt optional."""
-    images = [{**first, "reference_type": "BASE"}] + ([{**last, "reference_type": "LAST_FRAME"}] if last else [])
-    body = {"generation_mode": "frames", "reference_images": images}
-    body.update(_magi_options(prompt, duration=duration, aspect_ratio=aspect_ratio, generate_audio=generate_audio,
-                              enhance_prompt=enhance_prompt))
-    return call("POST", "/generations/image-to-video", body, timeout=120)
-
-
 HAPPYWAN_MODEL = "happywan"
 HAPPYWAN_ASPECTS = ("adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16")    # page default: adaptive
 HAPPYWAN_SECONDS = (2, 45)       # slider range, 1 s steps; AUTO_SECONDS lets the model decide (the page default)
@@ -381,60 +294,24 @@ def submit_happywan_frames(first: dict | None, last: dict | None = None, prompt:
     return call("POST", "/generations/image-to-video", body, timeout=120)
 
 
-def submit_happywan_video(prompt: str, videos: list[dict], *, mode: str = "reference", images: list[dict] = (),
-                          audios: list[dict] = (), duration: int = 5, aspect_ratio: str = "adaptive",
+def submit_happywan_video(prompt: str, videos: list[dict], *, mode: str = "edit", images: list[dict] = (),
+                          audios: list[dict] = (), duration: int = AUTO_SECONDS, aspect_ratio: str = "adaptive",
                           resolution: str = "1080P", generate_audio: bool = True, sample_count: int = 1,
                           output_format: str = "mp4") -> dict:
-    """HappyWan video to video: mode "reference" (参考生视频), "edit" (视频编辑: as long as the input, adaptive aspect)
-    or "extend" (视频延长: adaptive aspect). 1-10 reference videos (mp4/mov, 24-60 fps, at most 200 MB, 2-45 s,
-    45 s in total), up to 50 reference images and 10 reference audios."""
-    if mode not in ("reference", "edit", "extend"):
-        raise ValueError("HappyWan video mode is reference, edit or extend")
+    """Edit video at the input duration and aspect ratio. Existing callers can still pass duration and
+    aspect_ratio, which are ignored for edits."""
+    if mode != "edit":
+        raise ValueError("HappyWan video editing only supports mode='edit'")
     if not 1 <= len(videos) <= HAPPYWAN_LIMITS["videos"]:
-        raise ValueError("HappyWan video to video takes 1-10 reference videos")
-    body = {"generation_mode": mode, "reference_videos": [{**v, "reference_type": "BASE"} for v in videos]}
+        raise ValueError("HappyWan video editing takes 1-10 reference videos")
+    body = {"generation_mode": "edit", "reference_videos": [{**v, "reference_type": "BASE"} for v in videos]}
     if images:
         body["reference_images"] = [{**i, "reference_type": "BASE"} for i in images][:HAPPYWAN_LIMITS["images"]]
     if audios:
         body["reference_audios"] = list(audios)[:HAPPYWAN_LIMITS["audios"]]
-    if mode != "reference":
-        aspect_ratio = "adaptive"
-    if mode == "edit":
-        duration = AUTO_SECONDS
-    body.update(_happywan_options(prompt, duration=duration, aspect_ratio=aspect_ratio, resolution=resolution,
+    body.update(_happywan_options(prompt, duration=AUTO_SECONDS, aspect_ratio="adaptive", resolution=resolution,
                                   generate_audio=generate_audio, sample_count=sample_count, output_format=output_format))
     return call("POST", "/generations/video-to-video", body, timeout=120)
-
-
-IMAGE_MODELS = ("gpt-image-2.6-flare", "gpt-image-2.6-sunburst")   # GPT-Image-2.6 Flare (page default) / Sunburst
-IMAGE_ASPECTS = ("1:1", "2:3", "3:4", "4:5", "9:16", "16:9", "5:4", "4:3", "3:2", "adaptive")
-IMAGE_RESOLUTIONS = ("1K", "2K", "4K")      # 4K is marked experimental; not sent with aspect "adaptive"
-IMAGE_QUALITIES = ("low", "medium", "high", "xhigh", "max", "auto")
-IMAGE_FORMATS = ("png", "jpeg", "webp")
-
-
-def submit_image(prompt: str, images: list[dict] = (), *, model: str = IMAGE_MODELS[0], aspect_ratio: str = "1:1",
-                 resolution: str = "1K", quality: str = "auto", output_format: str = "png", background: str = "auto",
-                 compression: int = 100, sample_count: int = 1) -> dict:
-    """GPT-Image-2.6: text to image without `images`, image to image with 1-16 reference images (at most 50 MB each).
-    background: transparent/opaque/auto (no transparent for jpeg); compression only for jpeg/webp; 1-10 samples."""
-    if model not in IMAGE_MODELS or aspect_ratio not in IMAGE_ASPECTS or resolution not in IMAGE_RESOLUTIONS \
-            or quality not in IMAGE_QUALITIES or output_format not in IMAGE_FORMATS:
-        raise ValueError("unsupported GPT-Image-2.6 option")
-    if background not in ("auto", "opaque") + (() if output_format == "jpeg" else ("transparent",)):
-        raise ValueError(f"background {background} is not available for {output_format}")
-    if not 1 <= sample_count <= 10 or len(images) > 16 or not prompt or len(prompt) > 32000:
-        raise ValueError("GPT-Image-2.6 takes a prompt (<=32000 chars), up to 16 images and 1-10 samples")
-    body = {"prompt": prompt, "output_format": output_format, "aspect_ratio": aspect_ratio}
-    if aspect_ratio != "adaptive":
-        body["resolution"] = resolution
-    body.update(quality=quality, background=background, sample_count=sample_count, model=model)
-    if output_format != "png":
-        body["output_compression"] = compression
-    if images:
-        body = {"reference_images": [{**i, "reference_type": "BASE"} for i in images], **body}
-        return call("POST", "/generations/image-to-image", body, timeout=120)
-    return call("POST", "/generations/text-to-image", body, timeout=120)
 
 
 def generation(generation_id: str, *, wait_for_login: float = LOGIN_WAIT) -> dict:
