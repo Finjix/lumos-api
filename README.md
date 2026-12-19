@@ -10,7 +10,7 @@ Lumos（Legil）的登录凭证和 HTTP 调用，供本机所有工作流（vide
 2. 用 `python -m lumos_api auth` 在线确认账号。若提示无法打开锁、读写文件或解密，先检查沙箱权限和 `LUMOS_API_HOME`。在桌面端获准使用当前 Windows 用户、能读写共享目录的系统 Python 后重试原命令。重新扫码无法修复权限问题。
 3. 仅在确实缺少登录或服务端明确拒绝刷新凭据时，在**一端**运行 `python -m lumos_api login --timeout 1800`。另一端会复用这次登录。网关故障或响应异常时稍后重试，不清空凭据。
 
-已经提交的任务若在 `lumos.wait(generation_id)` 期间遇到刷新凭据被撤销，会提示登录，并在原超时内等待共享登录更新。登录恢复后继续查询同一个任务。若已超时，用原 `generation_id` 再调用 `lumos.wait`，避免重复提交和计费。
+已经提交的任务若在 `lumos.wait(generation_id)` 期间遇到刷新凭据被撤销，会提示登录，并等待共享登录更新。登录恢复后继续查询同一个任务。若已超时，用原 `generation_id` 再调用 `lumos.wait`，避免重复提交和计费。
 
 ## 共享机制和排查
 
@@ -72,7 +72,7 @@ video = lumos.upload(video_path, "video-to-video")
 started = lumos.submit_happywan_video(prompt, [video], mode="edit")
 ```
 
-`lumos.wait` 默认立即查询一次任务状态，之后每 60 秒轮询一次，单次调用的超时时间为 60 分钟。可用 `poll` 和 `timeout` 分别调整轮询间隔和超时时间，单位均为秒。传入 `timeout=None` 可持续轮询原任务，取消本地生成等待时限。
+`lumos.wait` 默认立即查询一次任务状态，之后每 60 秒轮询一次，默认持续等待原任务。可用 `poll` 和 `timeout` 设置轮询间隔和单个任务的本地等待时限，单位为秒。可选的 `resubmit` 是无参函数，负责重新提交并返回新任务 ID。仅当服务端明确返回当前任务超时失败时，才会等 3 分钟后调用它，最多 3 次，可能产生新费用。省略该函数时只查询原任务。
 
 - `lumos`：`call`、`user`、`upload`、`generation`、`wait`、`result_urls`。
 - `credentials`：`MissingCredential`、`get_secret` / `save_secret`（其他服务密钥）、`forget_lumos_login`。

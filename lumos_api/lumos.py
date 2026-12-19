@@ -36,6 +36,16 @@ class GenerationFailed(RuntimeError):
         super().__init__(f"generation {generation.get('generation_id')} {generation.get('status')}: {message}")
         self.generation = generation
 
+    @property
+    def timed_out(self) -> bool:
+        if self.generation.get("status") != "Failed":
+            return False
+        for key in ("error_code", "error_message", "raw_error_message", "code", "message", "error"):
+            value = str(self.generation.get(key, "")).lower().replace("_", " ").replace("-", " ")
+            if any(token in value for token in ("timeout", "time out", "timed out", "deadline exceeded", "超时")):
+                return True
+        return False
+
 
 def _login_id(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()[:12]
@@ -398,8 +408,25 @@ def _wait_for_replacement(generation_id: str, rejected: str, deadline: float):
         time.sleep(min(2, remaining))
 
 
-def wait(generation_id: str, *, timeout: float | None = 3600, poll: float = 60, on_poll=None) -> dict:
-    """Poll an existing job. A revoked login can be replaced by either desktop within the polling timeout."""
+def wait(generation_id: str, *, timeout: float | None = None, poll: float = 60, on_poll=None,
+         resubmit=None) -> dict:
+    """Poll indefinitely by default. Optional resubmit() returns a new ID after a confirmed timeout."""
+    for attempt in range(4):
+        try:
+            return _wait_once(generation_id, timeout, poll, on_poll)
+        except GenerationFailed as error:
+            if (resubmit is None or attempt == 3 or not error.timed_out
+                    or error.generation.get("generation_id") != generation_id):
+                raise
+            log(f"Lumos {generation_id} timed out on server. Retry {attempt + 1}/3 in 180s.")
+            time.sleep(180)
+            new_id = resubmit()
+            if not new_id or new_id == generation_id:
+                raise RuntimeError("Resubmission returned no new generation ID") from error
+            generation_id = new_id
+
+
+def _wait_once(generation_id, timeout, poll, on_poll):
     deadline = float("inf") if timeout is None else time.monotonic() + timeout
     while True:
         try:

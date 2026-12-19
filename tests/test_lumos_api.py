@@ -471,7 +471,7 @@ assert user["user_id"] == "u"
 
 
 class GenerationPolling(unittest.TestCase):
-    def test_default_interval_and_timeout(self):
+    def test_default_interval_and_explicit_timeout(self):
         with patch.object(lumos, "generation", return_value={"status": "Pending"}) as query, \
                 patch.object(lumos, "time") as clock:
             clock.monotonic.return_value = 0
@@ -483,7 +483,7 @@ class GenerationPolling(unittest.TestCase):
 
             clock.sleep.side_effect = advance
             with self.assertRaises(TimeoutError):
-                lumos.wait("job-123")
+                lumos.wait("job-123", timeout=3600)
             self.assertEqual(clock.monotonic.return_value, 3600)
             self.assertEqual(query.call_count, 61)
 
@@ -496,9 +496,24 @@ class GenerationPolling(unittest.TestCase):
             def advance(seconds):
                 clock.monotonic.return_value += seconds
             clock.sleep.side_effect = advance
-            self.assertEqual(lumos.wait("job-123", timeout=None), done)
+            self.assertEqual(lumos.wait("job-123"), done)
             self.assertEqual(clock.monotonic.return_value, 3720)
             self.assertTrue(all(call.args == ("job-123",) for call in query.call_args_list))
+
+
+    def test_server_timeout_retries_only_three_times(self):
+        failures = [{"generation_id": str(i), "status": "Failed", "error_code": "TASK_TIMEOUT"} for i in range(4)]
+        with patch.object(lumos, "generation", side_effect=failures), patch.object(lumos.time, "sleep") as sleep:
+            with self.assertRaises(lumos.GenerationFailed) as caught:
+                lumos.wait("0", resubmit=iter(["1", "2", "3"]).__next__)
+            self.assertEqual(caught.exception.generation["generation_id"], "3")
+            self.assertEqual([c.args for c in sleep.call_args_list], [(180,)] * 3)
+
+    def test_local_timeout_and_other_failures_do_not_resubmit(self):
+        for status, exc in [("Running", TimeoutError), ("Failed", lumos.GenerationFailed)]:
+            with patch.object(lumos, "generation", return_value={"generation_id": "g", "status": status}):
+                with self.assertRaises(exc):
+                    lumos.wait("g", timeout=0, resubmit=lambda: self.fail("unexpected resubmission"))
 
 
 class ResumeGeneration(Home):
