@@ -72,7 +72,7 @@ video = lumos.upload(video_path, "video-to-video")
 started = lumos.submit_happywan_video(prompt, [video], mode="edit")
 ```
 
-`lumos.wait` 默认立即查询一次任务状态，之后每 60 秒轮询一次，单次调用的超时时间为 60 分钟。可用 `poll` 和 `timeout` 分别调整轮询间隔和超时时间，单位均为秒。
+`lumos.wait` 默认立即查询一次任务状态，之后每 60 秒轮询一次，单次调用的超时时间为 60 分钟。可用 `poll` 和 `timeout` 分别调整轮询间隔和超时时间，单位均为秒。传入 `timeout=None` 可持续轮询原任务，取消本地生成等待时限。
 
 - `lumos`：`call`、`user`、`upload`、`generation`、`wait`、`result_urls`。
 - `credentials`：`MissingCredential`、`get_secret` / `save_secret`（其他服务密钥）、`forget_lumos_login`。

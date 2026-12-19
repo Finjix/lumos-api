@@ -488,6 +488,19 @@ class GenerationPolling(unittest.TestCase):
             self.assertEqual(query.call_count, 61)
 
 
+    def test_wait_without_deadline_polls_same_id_past_one_hour(self):
+        done = {"status": "Succeeded", "generation_id": "job-123"}
+        with patch.object(lumos, "generation", side_effect=[{"status": "Running"}] * 62 + [done]) as query, \
+                patch.object(lumos, "result_urls", return_value=["url"]), patch.object(lumos, "time") as clock:
+            clock.monotonic.return_value = 0
+            def advance(seconds):
+                clock.monotonic.return_value += seconds
+            clock.sleep.side_effect = advance
+            self.assertEqual(lumos.wait("job-123", timeout=None), done)
+            self.assertEqual(clock.monotonic.return_value, 3720)
+            self.assertTrue(all(call.args == ("job-123",) for call in query.call_args_list))
+
+
 class ResumeGeneration(Home):
     def setUp(self):
         super().setUp()
